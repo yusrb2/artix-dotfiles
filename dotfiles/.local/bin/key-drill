@@ -1,0 +1,820 @@
+#!/usr/bin/env python3
+"""Minimalist sequential keychord muscle-memory trainer for labwc."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import select
+import shutil
+import sys
+import termios
+import time
+import tty
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any
+
+XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+XDG_DATA = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+
+CHORDS_PATH = XDG_CONFIG / "labwc" / "keychords.tsv"
+RC_PATH = XDG_CONFIG / "labwc" / "rc.xml"
+STATS_DIR = XDG_DATA / "key-drill"
+STATS_PATH = STATS_DIR / "stats.json"
+
+RESET = "\033[0m"
+BOLD = "\033[1m"
+DIM = "\033[2m"
+RED = "\033[1;31m"
+GREEN = "\033[1;32m"
+YELLOW = "\033[1;33m"
+CYAN = "\033[1;36m"
+WHITE = "\033[1;37m"
+
+
+def load_keychords(path: Path) -> tuple[dict[str, str], list[dict[str, str]]]:
+    """Load group metadata and keychord entries from keychords.tsv."""
+    if not path.is_file():
+        raise FileNotFoundError(f"Keychord file not found: {path}")
+
+    groups: dict[str, str] = {}
+    chords: list[dict[str, str]] = []
+    with path.open("r", encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.rstrip("\n")
+            if not line.strip():
+                continue
+            parts = line.split("\t")
+            if parts[0] == "#group" and len(parts) >= 3:
+                groups[parts[1]] = parts[2]
+                continue
+            if parts[0].startswith("#") or len(parts) < 4:
+                continue
+            chords.append(
+                {
+                    "seq": parts[0].lower(),
+                    "cat": parts[1],
+                    "label": parts[2],
+                    "cmd": parts[3],
+                }
+            )
+    return groups, chords
+
+
+def load_rc_summary(path: Path) -> list[tuple[str, str]]:
+    """Parse top-level keybinds from labwc rc.xml for quick reference."""
+    if not path.is_file():
+        return []
+    try:
+        tree = ET.parse(path)
+    except ET.ParseError:
+        return []
+    root = tree.getroot()
+    kb = root.find("keyboard")
+    if kb is None:
+        return []
+
+    rows: list[tuple[str, str]] = []
+    for node in kb.findall("keybind"):
+        key = node.attrib.get("key", "")
+        if not key:
+            continue
+        pretty = (
+            key.replace("C-", "Ctrl+")
+            .replace("W-", "Super+")
+            .replace("A-", "Alt+")
+            .replace("S-", "Shift+")
+            .replace("Super_L", "Super (Tap)")
+        )
+        act = node.find("action")
+        desc = ""
+        if act is not None:
+            aname = act.attrib.get("name", "")
+            if aname == "Execute":
+                cmd = act.attrib.get("command", "")
+                cmd = cmd.replace("/home/yusrTix/.local/bin/", "")
+                desc = cmd
+            else:
+                extra = act.attrib.get("to") or act.attrib.get("direction") or ""
+                desc = f"{aname} {extra}".strip()
+        rows.append((pretty, desc))
+    return rows
+
+
+def default_stats() -> dict[str, Any]:
+    """Return initial empty stats structure."""
+    return {
+        "sessions": 0,
+        "best_streak": 0,
+        "best_speedrun_streak": 0,
+        "best_speedrun_avg_ms": 0,
+        "chords": {},
+    }
+
+
+def load_stats(path: Path = STATS_PATH) -> dict[str, Any]:
+    """Load persisted drill statistics from disk."""
+    if not path.is_file():
+        return default_stats()
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        base = default_stats()
+        base.update(data)
+        if not isinstance(base.get("chords"), dict):
+            base["chords"] = {}
+        return base
+    except (OSError, json.JSONDecodeError):
+        return default_stats()
+
+
+def save_stats(stats: dict[str, Any], path: Path = STATS_PATH) -> None:
+    """Atomically save drill statistics to ~/.local/share/key-drill/stats.json."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("w", encoding="utf-8") as fh:
+        json.dump(stats, fh, indent=2, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def get_chord_stat(stats: dict[str, Any], seq: str) -> dict[str, Any]:
+    """Retrieve or initialize per-chord stats record."""
+    chords_map = stats.setdefault("chords", {})
+    rec = chords_map.get(seq)
+    if not isinstance(rec, dict):
+        rec = {
+            "attempts": 0,
+            "correct": 0,
+            "wrong": 0,
+            "hints": 0,
+            "skips": 0,
+            "total_ms": 0,
+            "last_seen": 0,
+        }
+        chords_map[seq] = rec
+    return rec
+
+
+def weakness_score(seq: str, stats: dict[str, Any], now_ts: float) -> float:
+    """Score how urgently a chord needs practice (higher = weaker)."""
+    rec = stats.get("chords", {}).get(seq)
+    if not rec or rec.get("attempts", 0) == 0:
+        return 85.0 + random.uniform(0, 10)
+
+    attempts = max(1, rec.get("attempts", 0))
+    wrong = rec.get("wrong", 0)
+    hints = rec.get("hints", 0)
+    skips = rec.get("skips", 0)
+    correct = rec.get("correct", 0)
+    avg_ms = rec.get("total_ms", 0) / max(1, correct)
+
+    err_rate = (wrong + 1.2 * skips + 0.7 * hints) / attempts
+    speed_penalty = min(30.0, max(0.0, (avg_ms - 900.0) / 80.0))
+    days_ago = max(0.0, (now_ts - rec.get("last_seen", 0)) / 86400.0)
+    recency_bonus = min(20.0, days_ago * 4.0)
+    return err_rate * 100.0 + speed_penalty + recency_bonus + random.uniform(0, 3)
+
+
+def format_seq(seq: str) -> str:
+    """Format a key sequence like 'csa' as 'c > s > a'."""
+    return " > ".join(seq)
+
+
+def short_cmd(cmd: str) -> str:
+    """Shorten home script prefix for display."""
+    home_bin = str(Path.home() / ".local" / "bin") + "/"
+    return cmd.replace(home_bin, "").replace("/home/yusrTix/.local/bin/", "")
+
+
+class RawTerminal:
+    """Context manager to switch stdin into raw single-keypress mode safely."""
+
+    def __init__(self) -> None:
+        self.fd = sys.stdin.fileno()
+        self.old_attrs: list[Any] | None = None
+
+    def __enter__(self) -> "RawTerminal":
+        self.old_attrs = termios.tcgetattr(self.fd)
+        tty.setraw(self.fd)
+        sys.stdout.write("\033[?25l")
+        sys.stdout.flush()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self.old_attrs is not None:
+            termios.tcsetattr(self.fd, termios.TCSADRAIN, self.old_attrs)
+        sys.stdout.write("\033[?25h\033[0m")
+        sys.stdout.flush()
+
+
+def read_key(fd: int) -> str:
+    """Read one normalized key token from raw stdin without Enter."""
+    ch = os.read(fd, 1)
+    if not ch:
+        return "ESC"
+    if ch == b"\x03":
+        raise KeyboardInterrupt
+    if ch == b"\x1b":
+        rlist, _, _ = select.select([fd], [], [], 0.02)
+        if rlist:
+            os.read(fd, 16)
+        return "ESC"
+    if ch in (b"\x7f", b"\x08"):
+        return "BACKSPACE"
+    if ch == b"\t":
+        return "TAB"
+    if ch in (b"\r", b"\n"):
+        return "ENTER"
+    return ch.decode("utf-8", errors="ignore").lower()
+
+
+def clear_screen() -> None:
+    """Clear terminal and move cursor to home."""
+    sys.stdout.write("\033[H\033[2J")
+    sys.stdout.flush()
+
+
+def term_width() -> int:
+    """Return usable terminal width capped for compact layout."""
+    cols = shutil.get_terminal_size((76, 20)).columns
+    return max(50, min(74, cols - 2))
+
+
+def hr() -> str:
+    """Return horizontal divider matching terminal width."""
+    return f" {DIM}{'─' * term_width()}{RESET}"
+
+
+def render_slots(seq: str, pos: int, hint_char: str = "", error_msg: str = "") -> str:
+    """Render live sequential key slots with color feedback."""
+    parts = [f"{DIM}Super+Space{RESET}"]
+    for i, ch in enumerate(seq):
+        if i < pos:
+            parts.append(f"{GREEN}[ {ch} ]{RESET}")
+        elif i == pos:
+            if error_msg:
+                parts.append(f"{RED}[ _ ]{RESET}")
+            elif hint_char:
+                parts.append(f"{YELLOW}[ {hint_char} ]{RESET}")
+            else:
+                parts.append(f"{CYAN}[ _ ]{RESET}")
+        else:
+            parts.append(f"{DIM}[ . ]{RESET}")
+    return f" {f' {DIM}>{RESET} '.join(parts)}"
+
+
+def run_drill_session(
+    fd: int,
+    chords: list[dict[str, str]],
+    groups: dict[str, str],
+    stats: dict[str, Any],
+    mode_name: str,
+    speedrun: bool = False,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Run an interactive muscle-memory drill session and return next action."""
+    total = len(chords)
+    idx = 0
+    correct_count = 0
+    clean_count = 0
+    wrong_key_presses = 0
+    reaction_times: list[int] = []
+    streak = 0
+    best_session_streak = 0
+    session_misses: list[dict[str, Any]] = []
+
+    while idx < total:
+        item = chords[idx]
+        seq = item["seq"]
+        pos = 0
+        had_error_on_item = False
+        used_hint_on_item = False
+        hint_char = ""
+        error_msg = ""
+        started = time.monotonic()
+
+        while pos < len(seq):
+            clear_screen()
+            root_cat = seq[0]
+            cat_title = groups.get(root_cat, item["cat"])
+            counter = (
+                f"Streak: {GREEN}{streak}{RESET}  |  Best: {YELLOW}{stats.get('best_speedrun_streak', 0)}{RESET}"
+                if speedrun
+                else f"Soal {idx + 1}/{total}  |  Streak: {GREEN}{streak}{RESET}"
+            )
+            lines = [
+                f" {BOLD}key-drill{RESET} {DIM}({mode_name}){RESET}   {counter}",
+                hr(),
+                "",
+                f"  {DIM}Kategori :{RESET} {CYAN}{root_cat}{RESET} - {cat_title}",
+                f"  {DIM}Fungsi   :{RESET} {WHITE}{item['label']}{RESET}",
+                "",
+                render_slots(seq, pos, hint_char=hint_char, error_msg=error_msg),
+                "",
+            ]
+            if error_msg:
+                lines.append(f"  {RED}{error_msg}{RESET}")
+            elif hint_char:
+                lines.append(f"  {YELLOW}Hint: ketik '{hint_char}'{RESET}")
+            else:
+                lines.append(f"  {DIM}Ketik urutan tombol langsung (tanpa Enter){RESET}")
+
+            lines.extend(
+                [
+                    "",
+                    hr(),
+                    f"  {DIM}?: Hint huruf   |   Tab: Lewati & Lihat Jawaban   |   Backspace: Mundur   |   Esc: Selesai{RESET}",
+                ]
+            )
+            sys.stdout.write("\r\n".join(lines) + "\r\n")
+            sys.stdout.flush()
+
+            key = read_key(fd)
+            if key == "ESC":
+                idx = total
+                break
+            if key == "BACKSPACE":
+                if pos > 0:
+                    pos -= 1
+                hint_char = ""
+                error_msg = ""
+                continue
+            if key == "?":
+                hint_char = seq[pos]
+                used_hint_on_item = True
+                rec = get_chord_stat(stats, seq)
+                rec["hints"] += 1
+                error_msg = ""
+                continue
+            if key == "TAB":
+                rec = get_chord_stat(stats, seq)
+                rec["attempts"] += 1
+                rec["skips"] += 1
+                rec["last_seen"] = int(time.time())
+                streak = 0
+                session_misses.append({"item": item, "reason": "skip"})
+                clear_screen()
+                out = [
+                    f" {BOLD}key-drill{RESET} {DIM}({mode_name}) - Dilewati{RESET}",
+                    hr(),
+                    "",
+                    f"  {DIM}Fungsi  :{RESET} {WHITE}{item['label']}{RESET}",
+                    f"  {DIM}Jawaban :{RESET} {YELLOW}Super+Space > {format_seq(seq)}{RESET}",
+                    f"  {DIM}Perintah:{RESET} {DIM}{short_cmd(item['cmd'])}{RESET}",
+                    "",
+                    hr(),
+                    f"  {DIM}Tekan tombol apa saja untuk lanjut...{RESET}",
+                ]
+                sys.stdout.write("\r\n".join(out) + "\r\n")
+                sys.stdout.flush()
+                read_key(fd)
+                if speedrun:
+                    idx = total
+                break
+            if len(key) != 1 or not key.isalnum():
+                continue
+
+            if key == seq[pos]:
+                pos += 1
+                hint_char = ""
+                error_msg = ""
+                if pos == len(seq):
+                    elapsed_ms = int((time.monotonic() - started) * 1000)
+                    reaction_times.append(elapsed_ms)
+                    rec = get_chord_stat(stats, seq)
+                    rec["attempts"] += 1
+                    rec["correct"] += 1
+                    rec["total_ms"] += elapsed_ms
+                    rec["last_seen"] = int(time.time())
+                    correct_count += 1
+                    if not had_error_on_item and not used_hint_on_item:
+                        clean_count += 1
+                    streak += 1
+                    best_session_streak = max(best_session_streak, streak)
+                    stats["best_streak"] = max(stats.get("best_streak", 0), streak)
+                    if speedrun:
+                        stats["best_speedrun_streak"] = max(
+                            stats.get("best_speedrun_streak", 0), streak
+                        )
+
+                    clear_screen()
+                    ok_lines = [
+                        f" {BOLD}key-drill{RESET} {DIM}({mode_name}){RESET}",
+                        hr(),
+                        "",
+                        f"  {DIM}Fungsi :{RESET} {WHITE}{item['label']}{RESET}",
+                        "",
+                        render_slots(seq, len(seq)),
+                        "",
+                        f"  {GREEN}Benar! ({elapsed_ms} ms){RESET}",
+                    ]
+                    sys.stdout.write("\r\n".join(ok_lines) + "\r\n")
+                    sys.stdout.flush()
+                    time.sleep(0.32)
+            else:
+                wrong_key_presses += 1
+                rec = get_chord_stat(stats, seq)
+                rec["wrong"] += 1
+                if not had_error_on_item:
+                    session_misses.append({"item": item, "reason": "wrong"})
+                had_error_on_item = True
+                streak = 0
+                if speedrun:
+                    rec["attempts"] += 1
+                    rec["last_seen"] = int(time.time())
+                    clear_screen()
+                    fail_lines = [
+                        f" {BOLD}key-drill{RESET} {RED}Speedrun Berakhir!{RESET}",
+                        hr(),
+                        "",
+                        f"  {DIM}Tombol salah:{RESET} {RED}'{key}'{RESET} (seharusnya {YELLOW}'{seq[pos]}'{RESET})",
+                        f"  {DIM}Fungsi      :{RESET} {WHITE}{item['label']}{RESET}",
+                        f"  {DIM}Urutan benar:{RESET} {GREEN}Super+Space > {format_seq(seq)}{RESET}",
+                        f"  {DIM}Streak akhir:{RESET} {CYAN}{best_session_streak}{RESET}",
+                        "",
+                        hr(),
+                        f"  {DIM}Tekan tombol apa saja untuk ringkasan...{RESET}",
+                    ]
+                    sys.stdout.write("\r\n".join(fail_lines) + "\r\n")
+                    sys.stdout.flush()
+                    read_key(fd)
+                    idx = total
+                    break
+                error_msg = f"Salah '{key}' — coba lagi (atau '?' untuk hint)"
+
+        idx += 1
+        if speedrun and idx == total and pos == len(seq):
+            random.shuffle(chords)
+            idx = 0
+
+    stats["sessions"] = stats.get("sessions", 0) + 1
+    save_stats(stats)
+
+    attempts_total = correct_count + len(
+        [m for m in session_misses if m["reason"] == "skip"]
+    )
+    acc = (clean_count / max(1, attempts_total)) * 100.0 if attempts_total else 0.0
+    avg_ms = int(sum(reaction_times) / len(reaction_times)) if reaction_times else 0
+
+    now_ts = time.time()
+    weak_list = sorted(
+        chords,
+        key=lambda c: weakness_score(c["seq"], stats, now_ts),
+        reverse=True,
+    )
+    seen_seqs: set[str] = set()
+    weak_top: list[dict[str, str]] = []
+    for m in session_misses:
+        s = m["item"]["seq"]
+        if s not in seen_seqs:
+            weak_top.append(m["item"])
+            seen_seqs.add(s)
+    for c in weak_list:
+        if len(weak_top) >= 5:
+            break
+        if c["seq"] not in seen_seqs and stats.get("chords", {}).get(c["seq"], {}).get("wrong", 0) > 0:
+            weak_top.append(c)
+            seen_seqs.add(c["seq"])
+
+    while True:
+        clear_screen()
+        sum_lines = [
+            f" {BOLD}Ringkasan Sesi - {mode_name}{RESET}",
+            hr(),
+            f"  Benar: {GREEN}{correct_count}{RESET} | Clean (tanpa salah/hint): {CYAN}{clean_count}{RESET} | Akurasi: {WHITE}{acc:.0f}%{RESET}",
+            f"  Rata-rata reaksi: {YELLOW}{avg_ms} ms{RESET} ({avg_ms/1000:.2f}s)  |  Best streak sesi: {GREEN}{best_session_streak}{RESET}",
+            f"  All-time best streak: {CYAN}{stats.get('best_streak', 0)}{RESET}  |  Speedrun record: {CYAN}{stats.get('best_speedrun_streak', 0)}{RESET}",
+        ]
+        if weak_top:
+            sum_lines.append("")
+            sum_lines.append(f"  {BOLD}Shortcut untuk diulang:{RESET}")
+            for w in weak_top[:4]:
+                sum_lines.append(
+                    f"   {YELLOW}Super+Space > {format_seq(w['seq']):<10}{RESET} {w['label']}"
+                )
+        sum_lines.extend(
+            [
+                "",
+                hr(),
+                f"  {CYAN}[a]{RESET} Ulangi   {CYAN}[w]{RESET} Latih yang Lemah   {CYAN}[m]{RESET} Menu   {CYAN}[q]{RESET} Keluar",
+            ]
+        )
+        sys.stdout.write("\r\n".join(sum_lines) + "\r\n")
+        sys.stdout.flush()
+
+        k = read_key(fd)
+        if k in ("q", "ESC"):
+            return "quit", weak_top
+        if k == "m":
+            return "menu", weak_top
+        if k == "a":
+            return "again", weak_top
+        if k == "w":
+            return "weak", weak_top
+
+
+def show_category_picker(
+    fd: int, chords: list[dict[str, str]], groups: dict[str, str], stats: dict[str, Any]
+) -> str | None:
+    """Pick a top-level category letter with a single keypress."""
+    cats = sorted({c["seq"][0] for c in chords})
+    while True:
+        clear_screen()
+        lines = [
+            f" {BOLD}Category Focus - Pilih Cabang{RESET}",
+            hr(),
+            "",
+        ]
+        for cat in cats:
+            sub = [c for c in chords if c["seq"][0] == cat]
+            att = sum(stats.get("chords", {}).get(c["seq"], {}).get("attempts", 0) for c in sub)
+            cor = sum(stats.get("chords", {}).get(c["seq"], {}).get("correct", 0) for c in sub)
+            acc_str = f"{(cor / att * 100):.0f}%" if att > 0 else "baru"
+            gname = groups.get(cat, sub[0]["cat"])
+            lines.append(
+                f"   {YELLOW}[{cat}]{RESET} {gname:<26} {DIM}({len(sub):2d} chord, akurasi: {acc_str}){RESET}"
+            )
+        lines.extend(["", hr(), f"  {DIM}Ketuk huruf cabang  |  Esc: Kembali{RESET}"])
+        sys.stdout.write("\r\n".join(lines) + "\r\n")
+        sys.stdout.flush()
+
+        k = read_key(fd)
+        if k in ("ESC", "BACKSPACE", "q"):
+            return None
+        if k in cats:
+            return k
+
+
+def show_stats_tui(
+    fd: int, chords: list[dict[str, str]], stats: dict[str, Any]
+) -> None:
+    """Display local learning stats inside TUI."""
+    now_ts = time.time()
+    practiced = sum(
+        1 for c in chords if stats.get("chords", {}).get(c["seq"], {}).get("attempts", 0) > 0
+    )
+    total_att = sum(r.get("attempts", 0) for r in stats.get("chords", {}).values())
+    total_cor = sum(r.get("correct", 0) for r in stats.get("chords", {}).values())
+    total_ms = sum(r.get("total_ms", 0) for r in stats.get("chords", {}).values())
+    overall_acc = (total_cor / total_att * 100.0) if total_att else 0.0
+    avg_ms = int(total_ms / total_cor) if total_cor else 0
+
+    weakest = sorted(
+        [c for c in chords if stats.get("chords", {}).get(c["seq"], {}).get("attempts", 0) > 0],
+        key=lambda c: weakness_score(c["seq"], stats, now_ts),
+        reverse=True,
+    )[:5]
+
+    clear_screen()
+    lines = [
+        f" {BOLD}Statistik Latihan key-drill{RESET}",
+        hr(),
+        f"  Sesi selesai : {WHITE}{stats.get('sessions', 0)}{RESET}   |   Chord terlatih: {CYAN}{practiced}/{len(chords)}{RESET}",
+        f"  Akurasi total: {GREEN}{overall_acc:.0f}%{RESET} ({total_cor}/{total_att})   |   Rata-rata reaksi: {YELLOW}{avg_ms} ms{RESET}",
+        f"  Best streak  : {GREEN}{stats.get('best_streak', 0)}{RESET}   |   Speedrun record: {CYAN}{stats.get('best_speedrun_streak', 0)}{RESET}",
+        "",
+    ]
+    if weakest:
+        lines.append(f"  {BOLD}Top 5 Terlemah:{RESET}")
+        for w in weakest:
+            rec = stats["chords"][w["seq"]]
+            lines.append(
+                f"   {YELLOW}{format_seq(w['seq']):<10}{RESET} {w['label'][:36]:<36} {DIM}(salah:{rec.get('wrong',0)} hint:{rec.get('hints',0)}){RESET}"
+            )
+    else:
+        lines.append(f"  {DIM}Belum ada riwayat latihan. Mulai Quick Drill untuk mencatat progres.{RESET}")
+
+    lines.extend(["", hr(), f"  {DIM}Data: {STATS_PATH}  |  Tekan tombol apa saja...{RESET}"])
+    sys.stdout.write("\r\n".join(lines) + "\r\n")
+    sys.stdout.flush()
+    read_key(fd)
+
+
+def show_rc_tui(fd: int, rc_rows: list[tuple[str, str]]) -> None:
+    """Display main labwc rc.xml bindings inside TUI with simple paging."""
+    page = 0
+    per_page = 10
+    total_pages = max(1, (len(rc_rows) + per_page - 1) // per_page)
+    while True:
+        clear_screen()
+        chunk = rc_rows[page * per_page : (page + 1) * per_page]
+        lines = [
+            f" {BOLD}Shortcut Utama labwc (rc.xml){RESET}  {DIM}[Hal {page + 1}/{total_pages}]{RESET}",
+            hr(),
+        ]
+        for k, desc in chunk:
+            lines.append(f"  {YELLOW}{k:<20}{RESET} {desc[:48]}")
+        lines.extend(
+            [
+                hr(),
+                f"  {CYAN}[n]{RESET} Berikutnya   {CYAN}[p]{RESET} Sebelumnya   {CYAN}[q/Esc]{RESET} Kembali",
+            ]
+        )
+        sys.stdout.write("\r\n".join(lines) + "\r\n")
+        sys.stdout.flush()
+        k = read_key(fd)
+        if k in ("q", "ESC", "BACKSPACE"):
+            return
+        if k in ("n", " ") and page + 1 < total_pages:
+            page += 1
+        elif k == "p" and page > 0:
+            page -= 1
+
+
+def build_deck(
+    mode: str,
+    chords: list[dict[str, str]],
+    stats: dict[str, Any],
+    count: int,
+    cat: str | None = None,
+) -> list[dict[str, str]]:
+    """Build ordered list of chords for the requested drill mode."""
+    now_ts = time.time()
+    if mode == "cat" and cat:
+        pool = [c for c in chords if c["seq"].startswith(cat)]
+        random.shuffle(pool)
+        return pool
+    if mode == "weak":
+        ranked = sorted(
+            chords,
+            key=lambda c: weakness_score(c["seq"], stats, now_ts),
+            reverse=True,
+        )
+        return ranked[: min(count, len(ranked))]
+    if mode == "speedrun":
+        pool = list(chords)
+        random.shuffle(pool)
+        return pool
+    pool = list(chords)
+    random.shuffle(pool)
+    return pool[: min(count, len(pool))]
+
+
+def launch_mode(
+    fd: int,
+    mode: str,
+    chords: list[dict[str, str]],
+    groups: dict[str, str],
+    stats: dict[str, Any],
+    count: int,
+    cat: str | None = None,
+) -> str:
+    """Run selected mode and handle repeat/weak follow-up actions."""
+    cur_mode = mode
+    cur_cat = cat
+    while True:
+        if cur_mode == "cat" and not cur_cat:
+            cur_cat = show_category_picker(fd, chords, groups, stats)
+            if not cur_cat:
+                return "menu"
+
+        deck = build_deck(cur_mode, chords, stats, count, cur_cat)
+        if not deck:
+            return "menu"
+
+        if cur_mode == "quick":
+            title = f"Quick Drill ({len(deck)} Soal)"
+        elif cur_mode == "cat":
+            title = f"Category: {cur_cat} - {groups.get(cur_cat, '')}"
+        elif cur_mode == "weak":
+            title = f"Weakest First ({len(deck)} Soal)"
+        else:
+            title = "Speedrun / Streak"
+
+        action, _ = run_drill_session(
+            fd, deck, groups, stats, title, speedrun=(cur_mode == "speedrun")
+        )
+        if action == "again":
+            continue
+        if action == "weak":
+            cur_mode = "weak"
+            cur_cat = None
+            continue
+        return action
+
+
+def run_tui(args: argparse.Namespace) -> int:
+    """Run interactive terminal UI."""
+    groups, chords = load_keychords(CHORDS_PATH)
+    rc_rows = load_rc_summary(RC_PATH)
+    stats = load_stats()
+
+    with RawTerminal() as term:
+        fd = term.fd
+
+        if args.quick:
+            launch_mode(fd, "quick", chords, groups, stats, args.count)
+            return 0
+        if args.cat:
+            cat = args.cat.lower()
+            if not any(c["seq"].startswith(cat) for c in chords):
+                clear_screen()
+                sys.stdout.write(f" {RED}Kategori '{cat}' tidak ditemukan di {CHORDS_PATH}.{RESET}\r\n")
+                sys.stdout.flush()
+                time.sleep(1.2)
+                return 1
+            launch_mode(fd, "cat", chords, groups, stats, args.count, cat=cat)
+            return 0
+        if args.weak:
+            launch_mode(fd, "weak", chords, groups, stats, args.count)
+            return 0
+        if args.speedrun:
+            launch_mode(fd, "speedrun", chords, groups, stats, args.count)
+            return 0
+
+        while True:
+            clear_screen()
+            lines = [
+                f" {BOLD}key-drill{RESET} {DIM}- Labwc Keychord Muscle-Memory Trainer ({len(chords)} chords){RESET}",
+                hr(),
+                "",
+                f"   {CYAN}[1]{RESET} Quick Drill          {DIM}10 soal acak dari semua kategori{RESET}",
+                f"   {CYAN}[2]{RESET} Category Focus       {DIM}Fokus 1 cabang (s / c / n / a / w / h){RESET}",
+                f"   {CYAN}[3]{RESET} Weakest First        {DIM}Prioritaskan shortcut tersulit/belum hafal{RESET}",
+                f"   {CYAN}[4]{RESET} Speedrun / Streak    {DIM}Beruntun tanpa salah (Best: {stats.get('best_speedrun_streak', 0)}){RESET}",
+                "",
+                f"   {YELLOW}[s]{RESET} Statistik            {YELLOW}[r]{RESET} Referensi rc.xml ({len(rc_rows)} bind)            {RED}[q]{RESET} Keluar",
+                "",
+                hr(),
+                f"  {DIM}Ketuk angka/huruf untuk langsung mulai (tanpa Enter){RESET}",
+            ]
+            sys.stdout.write("\r\n".join(lines) + "\r\n")
+            sys.stdout.flush()
+
+            k = read_key(fd)
+            if k in ("q", "ESC"):
+                return 0
+            if k == "1":
+                if launch_mode(fd, "quick", chords, groups, stats, args.count) == "quit":
+                    return 0
+            elif k == "2":
+                if launch_mode(fd, "cat", chords, groups, stats, args.count) == "quit":
+                    return 0
+            elif k == "3":
+                if launch_mode(fd, "weak", chords, groups, stats, args.count) == "quit":
+                    return 0
+            elif k == "4":
+                if launch_mode(fd, "speedrun", chords, groups, stats, args.count) == "quit":
+                    return 0
+            elif k == "s":
+                show_stats_tui(fd, chords, stats)
+            elif k == "r":
+                show_rc_tui(fd, rc_rows)
+
+
+def print_cli_stats() -> int:
+    """Print summary stats non-interactively."""
+    _, chords = load_keychords(CHORDS_PATH)
+    stats = load_stats()
+    practiced = sum(
+        1 for c in chords if stats.get("chords", {}).get(c["seq"], {}).get("attempts", 0) > 0
+    )
+    print(f"Total keychords : {len(chords)}")
+    print(f"Practiced       : {practiced}/{len(chords)}")
+    print(f"Sessions        : {stats.get('sessions', 0)}")
+    print(f"Best streak     : {stats.get('best_streak', 0)}")
+    print(f"Speedrun record : {stats.get('best_speedrun_streak', 0)}")
+    print(f"Stats file      : {STATS_PATH}")
+    return 0
+
+
+def print_cli_rc() -> int:
+    """Print rc.xml main keybinds non-interactively."""
+    rows = load_rc_summary(RC_PATH)
+    for k, desc in rows:
+        print(f"{k:<22} | {desc}")
+    return 0
+
+
+def parse_args() -> argparse.Namespace:
+    """Parse CLI arguments."""
+    p = argparse.ArgumentParser(
+        prog="key-drill",
+        description="Sequential keychord muscle-memory trainer for labwc.",
+    )
+    p.add_argument("--quick", action="store_true", help="Mulai Quick Drill langsung")
+    p.add_argument("--cat", metavar="KEY", help="Fokus kategori (s, c, n, a, w, h)")
+    p.add_argument("--weak", action="store_true", help="Latih shortcut terlemah lebih dulu")
+    p.add_argument("--speedrun", action="store_true", help="Mulai Speedrun / Streak Mode")
+    p.add_argument("-n", "--count", type=int, default=10, help="Jumlah soal (default: 10)")
+    p.add_argument("--stats", action="store_true", help="Tampilkan ringkasan statistik lalu keluar")
+    p.add_argument("--rc", action="store_true", help="Tampilkan ringkasan keybind rc.xml lalu keluar")
+    return p.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    if args.stats:
+        return print_cli_stats()
+    if args.rc:
+        return print_cli_rc()
+    try:
+        return run_tui(args)
+    except KeyboardInterrupt:
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

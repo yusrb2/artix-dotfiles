@@ -101,3 +101,4 @@ wt	Tools	TUI Hub	/home/yusrTix/.local/bin/tui-hub
 # --- h: Help ---
 hk	Help	Master Shortcuts (show-keys)	/home/yusrTix/.local/bin/show-keys
 hc	Help	Daftar Keychord (show-keys --chords)	/home/yusrTix/.local/bin/show-keys --chords
+hd	Help	Keychord Drill Quiz (key-drill)	footclient --app-id=tui-chord -e /home/yusrTix/.local/bin/key-drill
