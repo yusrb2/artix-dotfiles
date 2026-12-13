@@ -1,0 +1,103 @@
+# Keychord Registry (Single source of truth untuk keychord & show-keys)
+# Format metadata grup: #group<TAB><prefix><TAB><Nama Cabang>
+# Format entri aksi:    <seq><TAB><Kategori><TAB><Label><TAB><Command>
+
+#group	s	System / Power / Audio
+#group	ss	Status Sistem
+#group	sa	Audio Mode
+#group	sp	Power
+#group	sm	Maintenance
+
+#group	c	Capture / Clipboard / QR
+#group	cs	Screenshot
+#group	cc	Clipboard
+#group	cq	QR Bridge
+
+#group	n	Notes / Timer / Text
+#group	nn	Quick Note
+#group	nw	Worklog
+#group	nt	Quick Timer
+
+#group	a	AI / Assistant / Voice
+#group	aa	AI Ask
+#group	av	Voice
+
+#group	w	Work / Window / Net
+#group	wm	Work Mode
+#group	wr	RDP WinPro
+
+#group	h	Help
+
+# --- s: System / Power / Audio ---
+ssa	System	Status Sistem Lengkap (HUD)	/home/yusrTix/.local/bin/sys-status
+ssp	System	Status Power, Suhu & Baterai	/home/yusrTix/.local/bin/sys-status power
+ssn	System	Status Network, DNS & VPN	/home/yusrTix/.local/bin/sys-status net
+ssm	System	Status RAM & ZRAM	/home/yusrTix/.local/bin/sys-status mem
+sat	Audio	Toggle Audiophile EQ <-> Direct	/home/yusrTix/.local/bin/audio-mode
+sae	Audio	Paksa Mode Audiophile EQ	/home/yusrTix/.local/bin/audio-mode eq
+sad	Audio	Paksa Mode Direct Sink	/home/yusrTix/.local/bin/audio-mode direct
+sam	Audio	Mute / Unmute Volume	/home/yusrTix/.local/bin/osd-control vol-mute
+sc	Power	Caffeine Toggle (Jeda/Lanjut Idle)	/home/yusrTix/.local/bin/caffeine-toggle
+spl	Power	Lock Screen (gtklock)	gtklock -d
+sps	Power	Lock & Suspend (Sleep)	gtklock -d && loginctl suspend
+spm	Power	Menu Power (fuzzel)	/home/yusrTix/.local/bin/sys-menu power
+smc	Maint	Audit Clean System	footclient --app-id=tui-small -e /home/yusrTix/.local/bin/clean-system
+smd	Maint	AI System Doctor	/home/yusrTix/.local/bin/ai-doctor
+sms	Maint	Sync Dotfiles ke GitHub	footclient --app-id=tui-small -e sh -c '/home/yusrTix/artix-dotfiles/scripts/sync-dotfiles.sh; printf "\nTekan Enter untuk menutup..."; read -r _'
+sr	System	Reload Konfigurasi labwc	labwc --reconfigure
+
+# --- c: Capture / Clipboard / Color / QR ---
+csa	Capture	Screenshot Area	/home/yusrTix/.local/bin/snap-shot area
+csf	Capture	Screenshot Fullscreen	/home/yusrTix/.local/bin/snap-shot full
+csd	Capture	Screenshot Delay 3 Detik	/home/yusrTix/.local/bin/snap-shot delay
+csp	Capture	Screen Spot (Freeze / Annotate)	/home/yusrTix/.local/bin/screen-spot
+ccp	Clip	Pilih Riwayat Clipboard (cliphist)	/home/yusrTix/.local/bin/clip-pick
+ccw	Clip	Hapus Semua Riwayat Clipboard	/home/yusrTix/.local/bin/clip-pick --wipe
+co	Capture	OCR Snap (Area -> Teks)	/home/yusrTix/.local/bin/ocr-snap
+ck	Capture	Color Picker (Hex -> Clipboard)	/home/yusrTix/.local/bin/color-pick
+cqg	QR	Generate QR dari Clipboard	/home/yusrTix/.local/bin/qr-bridge
+cqs	QR	Scan QR dari Layar	/home/yusrTix/.local/bin/qr-bridge --scan
+
+# --- n: Notes / Journal / Timer / Expander ---
+nno	Notes	Buka Catatan Harian	/home/yusrTix/.local/bin/quick-note
+nns	Notes	Cari Catatan	/home/yusrTix/.local/bin/quick-note search
+np	Notes	Pin Note (Notifikasi Sticky)	/home/yusrTix/.local/bin/pin-note
+ns	Notes	Scratchpad (tmux)	/home/yusrTix/.local/bin/scratchpad
+nwa	Worklog	Worklog Menu / Entri Cepat	/home/yusrTix/.local/bin/worklog
+nwo	Worklog	Buka File Worklog (Micro)	/home/yusrTix/.local/bin/worklog open
+nwr	Worklog	Salin Rekap Worklog Hari Ini	/home/yusrTix/.local/bin/worklog recap
+nt1	Timer	Mulai Timer 5 Menit (Break)	/home/yusrTix/.local/bin/quick-timer 5
+nt2	Timer	Mulai Timer 15 Menit (Tiket)	/home/yusrTix/.local/bin/quick-timer 15
+nt3	Timer	Mulai Timer 25 Menit (Pomodoro)	/home/yusrTix/.local/bin/quick-timer 25
+nt4	Timer	Mulai Timer 45 Menit (Deep Work)	/home/yusrTix/.local/bin/quick-timer 45
+ntc	Timer	Batalkan Timer Aktif	/home/yusrTix/.local/bin/quick-timer cancel
+ne	Notes	Text Expander (Template IT)	/home/yusrTix/.local/bin/text-expand
+
+# --- a: AI / Assistant / Voice / Lookup ---
+aaf	AI	AI Ask (Fuzzel Quick View)	/home/yusrTix/.local/bin/ai-ask --fuzzel-view
+aac	AI	AI Ask (Chat Interaktif)	/home/yusrTix/.local/bin/ai-ask --chat
+aap	AI	AI Ask (Analisis Clipboard)	/home/yusrTix/.local/bin/ai-ask --clip
+ad	AI	AI System Doctor	/home/yusrTix/.local/bin/ai-doctor
+as	AI	Smart Action (Clipboard)	/home/yusrTix/.local/bin/smart-act
+al	AI	Quick Lookup	/home/yusrTix/.local/bin/quick-lookup
+avc	Voice	Voice Core	/home/yusrTix/.local/bin/voice-core
+ava	Voice	Voice Core AI	/home/yusrTix/.local/bin/voice-core --ai
+avw	Voice	Voice Wake Toggle	/home/yusrTix/.local/bin/voice-wake toggle
+
+# --- w: Work / Window / Network / RDP ---
+wmm	Work	Work Mode (Menu Fuzzel)	/home/yusrTix/.local/bin/work-mode
+wm1	Work	Work Mode 1: IT Support Shift	/home/yusrTix/.local/bin/work-mode 1
+wm2	Work	Work Mode 2: Coding & Kuliah	/home/yusrTix/.local/bin/work-mode 2
+wm3	Work	Work Mode 3: Zen Browser Saja	/home/yusrTix/.local/bin/work-mode 3
+wm4	Work	Work Mode 4: Clean Slate	/home/yusrTix/.local/bin/work-mode 4
+wf	Work	Focus Mode (DND + Jeda Idle)	/home/yusrTix/.local/bin/focus-mode
+wrp	RDP	RDP WinPro: Pilih Host	/home/yusrTix/.local/bin/rdp-winpro --pick
+wrg	RDP	RDP WinPro: Default LAN GFX	/home/yusrTix/.local/bin/rdp-winpro --gfx
+wrl	RDP	RDP WinPro: Default WAN Legacy	/home/yusrTix/.local/bin/rdp-winpro --legacy
+wn	Net	Network Diagnostics	/home/yusrTix/.local/bin/net-diag
+ws	Window	Window Switcher	/home/yusrTix/.local/bin/win-switch
+wt	Tools	TUI Hub	/home/yusrTix/.local/bin/tui-hub
+
+# --- h: Help ---
+hk	Help	Master Shortcuts (show-keys)	/home/yusrTix/.local/bin/show-keys
+hc	Help	Daftar Keychord (show-keys --chords)	/home/yusrTix/.local/bin/show-keys --chords

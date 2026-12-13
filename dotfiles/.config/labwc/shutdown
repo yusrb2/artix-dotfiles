@@ -2,7 +2,7 @@
 /home/yusrTix/.local/bin/dot-sync --quiet >/dev/null 2>&1 || true
 
 # Hentikan daemon sesi Wayland agar tidak menumpuk saat restart/re-login labwc
-for proc in swayidle wlsunset swaybg mako waycorner wob udiskie libinput-gestures wl-paste; do
+for proc in swayidle wlsunset swaybg mako waycorner kanshi wob udiskie libinput-gestures wl-paste; do
     pkill -u "$USER" -x "$proc" >/dev/null 2>&1 || true
 done
 for pat in '/.local/bin/bat-guard' '/.local/bin/net-watch' '/.local/bin/auto-tidy'; do

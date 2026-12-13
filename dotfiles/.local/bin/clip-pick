@@ -1,0 +1,11 @@
+#!/bin/sh
+if [ "${1:-}" = "--wipe" ]; then
+    cliphist wipe
+    notify-send -r 986 -t 2500 "Clipboard Dibersihkan" "Riwayat cliphist telah dikosongkan"
+    exit 0
+fi
+
+sel=$(cliphist list | fuzzel --dmenu --prompt="Clipboard ❯ " --width=60 --lines=12)
+[ -z "$sel" ] && exit 0
+
+printf '%s\n' "$sel" | cliphist decode | wl-copy

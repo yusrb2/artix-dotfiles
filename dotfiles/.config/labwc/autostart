@@ -37,6 +37,10 @@ if command -v waycorner >/dev/null 2>&1; then
     run_once_bin waycorner
 fi
 
+if command -v kanshi >/dev/null 2>&1; then
+    run_once_bin kanshi
+fi
+
 run_once_bin swayidle -w \
     timeout 300 'gtklock -d' \
     timeout 600 'wlopm --off *' resume 'wlopm --on *' \

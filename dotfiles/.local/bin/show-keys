@@ -1,6 +1,38 @@
 #!/bin/sh
 RC="$HOME/.config/labwc/rc.xml"
 GEST="$HOME/.config/libinput-gestures.conf"
+CHORDS="$HOME/.config/labwc/keychords.tsv"
+
+CHORD_LIST=""
+if [ -r "$CHORDS" ]; then
+    CHORD_LIST=$(awk -F'\t' '
+    !/^#/ && NF >= 4 {
+        seq = $1
+        cat = $2
+        lbl = $3
+        cmd = $4
+        pretty = "Super+Space"
+        n = length(seq)
+        for (i = 1; i <= n; i++) {
+            pretty = pretty " -> " substr(seq, i, 1)
+        }
+        printf "[chord]   %-24s | [%s] %s ::EXEC:: %s\n", pretty, cat, lbl, cmd
+    }' "$CHORDS")
+fi
+
+if [ "${1:-}" = "--chords" ]; then
+    DISPLAY_LIST=$(printf '%s\n' "$CHORD_LIST" | sed 's/ ::EXEC:: .*//')
+    SELECTED=$(printf '%s\n' "$DISPLAY_LIST" | fuzzel --dmenu --prompt="Keychords (Super+Space) ❯ " --width=84 --lines=18)
+    [ -z "$SELECTED" ] && exit 0
+    FULL_LINE=$(printf '%s\n' "$CHORD_LIST" | awk -v sel="$SELECTED" '{k=$0; sub(/ ::EXEC:: .*/, "", k); if (k == sel) {print; exit}}')
+    case "$FULL_LINE" in
+        *" ::EXEC:: "*)
+            CMD=${FULL_LINE#* ::EXEC:: }
+            PATH="$HOME/.local/bin:$PATH" setsid -f sh -c "$CMD" </dev/null >/dev/null 2>&1 || sh -c "$CMD" >/dev/null 2>&1 &
+            ;;
+    esac
+    exit 0
+fi
 
 LIST=$(awk '
 BEGIN {
@@ -71,11 +103,12 @@ INAPP="[tui-hub] Super+u -> 1..18        | NetMon/Ping/Disk/Share/KB/MPV/AI/Doct
 [sync]    dot-sync               | Backup Dotfiles ke ~/dotfiles & Git ::EXEC:: /home/yusrTix/.local/bin/dot-sync
 [clean]   clean-system           | Audit & Hapus Paket Mubazir / Orphan ::EXEC:: footclient --app-id=tui-small -e /home/yusrTix/.local/bin/clean-system"
 
-DISPLAY_LIST=$(printf '%s\n%s\n' "$LIST" "$INAPP" | sed 's/ ::EXEC:: .*//')
-SELECTED=$(printf '%s\n' "$DISPLAY_LIST" | fuzzel --dmenu --prompt="Master Shortcuts ❯ " --width=76 --lines=16)
+COMBINED=$(printf '%s\n%s\n%s\n' "$CHORD_LIST" "$LIST" "$INAPP" | awk 'NF')
+DISPLAY_LIST=$(printf '%s\n' "$COMBINED" | sed 's/ ::EXEC:: .*//')
+SELECTED=$(printf '%s\n' "$DISPLAY_LIST" | fuzzel --dmenu --prompt="Master Shortcuts ❯ " --width=82 --lines=18)
 [ -z "$SELECTED" ] && exit 0
 
-FULL_LINE=$(printf '%s\n' "$LIST" "$INAPP" | awk -v sel="$SELECTED" '{k=$0; sub(/ ::EXEC:: .*/, "", k); if (k == sel) {print; exit}}')
+FULL_LINE=$(printf '%s\n' "$COMBINED" | awk -v sel="$SELECTED" '{k=$0; sub(/ ::EXEC:: .*/, "", k); if (k == sel) {print; exit}}')
 case "$FULL_LINE" in
     *" ::EXEC:: "*)
         CMD=${FULL_LINE#* ::EXEC:: }

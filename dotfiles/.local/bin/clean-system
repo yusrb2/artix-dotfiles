@@ -2,7 +2,7 @@
 set -euo pipefail
 
 CANDIDATES=(
-    waybar swaync kanshi wlogout nwg-drawer xsettingsd
+    waybar swaync wlogout nwg-drawer xsettingsd
     easyeffects xdotool nano numbat impala blueman
 )
 

@@ -1,0 +1,19 @@
+#!/bin/sh
+STATE="/tmp/caffeine.active"
+
+if [ -f "$STATE" ]; then
+    rm -f "$STATE"
+    if [ ! -f "/tmp/focus-mode.active" ] && ! pgrep -u "$USER" -x swayidle >/dev/null 2>&1; then
+        setsid -f swayidle -w \
+            timeout 300 'gtklock -d' \
+            timeout 600 'wlopm --off *' resume 'wlopm --on *' \
+            timeout 900 'loginctl suspend' \
+            before-sleep 'gtklock -d' \
+            after-resume 'wlopm --on *' </dev/null >/dev/null 2>&1
+    fi
+    notify-send -r 985 -t 3000 "Caffeine: NONAKTIF" "Auto-lock & suspend kembali aktif"
+else
+    touch "$STATE"
+    pkill -u "$USER" -x swayidle 2>/dev/null || true
+    notify-send -r 985 -t 3000 "Caffeine: AKTIF" "Auto-lock & suspend dijeda (swayidle berhenti)"
+fi

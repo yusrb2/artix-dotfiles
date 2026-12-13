@@ -12,6 +12,16 @@ case "$1" in
             notify-send -r 991 -t 2500 "Screenshot" "Layar penuh disimpan & disalin ke clipboard"
         fi
         ;;
+    delay)
+        notify-send -r 991 -t 2600 "Screenshot Delay" "Mengambil layar penuh dalam 3 detik..."
+        sleep 3
+        if command -v satty >/dev/null 2>&1; then
+            grim - | satty --filename - --output-filename "$FILE" --copy-command wl-copy --early-exit
+        else
+            grim "$FILE" && wl-copy < "$FILE"
+            notify-send -r 991 -t 2500 "Screenshot Delay" "Layar penuh disimpan & disalin ke clipboard"
+        fi
+        ;;
     area)
         GEOM=$(slurp 2>/dev/null)
         [ -z "$GEOM" ] && exit 0

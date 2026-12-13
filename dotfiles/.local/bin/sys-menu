@@ -23,7 +23,7 @@ case "$mode" in
         esac
         ;;
     clip)
-        cliphist list | fuzzel --dmenu --prompt="Clipboard ❯ " --width=55 --lines=10 | cliphist decode | wl-copy
+        exec /home/yusrTix/.local/bin/clip-pick
         ;;
     calc)
         exp=$(printf "" | fuzzel --dmenu --prompt="Hitung ❯ " --lines=0 --width=35)

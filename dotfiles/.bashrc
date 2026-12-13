@@ -64,11 +64,18 @@ aicmd() {
     fi
 }
 
+if command -v fd >/dev/null 2>&1; then
+    export FZF_DEFAULT_COMMAND='fd --type f --hidden --exclude .git'
+    export FZF_CTRL_T_COMMAND="$FZF_DEFAULT_COMMAND"
+fi
 if command -v fzf >/dev/null 2>&1; then
     eval "$(fzf --bash)"
 fi
 if command -v zoxide >/dev/null 2>&1; then
     eval "$(zoxide init bash)"
+fi
+if command -v direnv >/dev/null 2>&1; then
+    eval "$(direnv hook bash)"
 fi
 
 __cmd_timer_start() {

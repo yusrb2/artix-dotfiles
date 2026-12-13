@@ -1,66 +1,116 @@
 #!/bin/sh
-route_info=$(ip -4 route get 1.1.1.1 2>/dev/null)
-if [ -n "$route_info" ]; then
-    set -- $route_info
-    gw=""
-    dev=""
-    ip4=""
-    while [ "$#" -gt 0 ]; do
-        case "$1" in
-            via) gw="$2"; shift ;;
-            dev) dev="$2"; shift ;;
-            src) ip4="$2"; shift ;;
+mode="${1:-all}"
+
+get_net() {
+    route_info=$(ip -4 route get 1.1.1.1 2>/dev/null)
+    if [ -n "$route_info" ]; then
+        set -- $route_info
+        gw=""; dev=""; ip4=""
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                via) gw="$2"; shift ;;
+                dev) dev="$2"; shift ;;
+                src) ip4="$2"; shift ;;
+            esac
+            shift
+        done
+        net_str="${dev:-?}: ${ip4:-?} (GW: ${gw:-direct})"
+    else
+        net_str="Offline"
+    fi
+
+    dns_list=""
+    while read -r k v _; do
+        [ "$k" = "nameserver" ] && dns_list="${dns_list:+$dns_list, }$v"
+    done < /etc/resolv.conf
+    [ -z "$dns_list" ] && dns_list="N/A"
+
+    vpn_if=$(ip -br link show 2>/dev/null | awk '$1 ~ /^(wg|tun|tap|tailscale)/ {printf "%s ", $1}')
+    [ -n "$vpn_if" ] && vpn_str="VPN: ${vpn_if% }" || vpn_str="VPN: Off"
+}
+
+get_power() {
+    temp_c="N/A"
+    for z in /sys/class/thermal/thermal_zone*; do
+        [ -r "$z/type" ] || continue
+        read -r ztype < "$z/type"
+        case "$ztype" in
+            x86_pkg_temp|TCPU)
+                read -r zval < "$z/temp"
+                temp_c="$((zval / 1000))°C"
+                break
+                ;;
         esac
-        shift
     done
-    net_str="${dev:-?}: ${ip4:-?} (GW: ${gw:-direct})"
-else
-    net_str="Offline"
-fi
 
-dns_list=""
-while read -r k v _; do
-    [ "$k" = "nameserver" ] && dns_list="${dns_list:+$dns_list, }$v"
-done < /etc/resolv.conf
-[ -z "$dns_list" ] && dns_list="N/A"
-
-vpn_if=$(ip -br link show 2>/dev/null | awk '$1 ~ /^(wg|tun|tap|tailscale)/ {printf "%s ", $1}')
-[ -n "$vpn_if" ] && vpn_str="VPN: ${vpn_if% }" || vpn_str="VPN: Off"
-
-temp_c="N/A"
-for z in /sys/class/thermal/thermal_zone*; do
-    [ -r "$z/type" ] || continue
-    read -r ztype < "$z/type"
-    case "$ztype" in
-        x86_pkg_temp|TCPU)
-            read -r zval < "$z/temp"
-            temp_c="$((zval / 1000))°C"
+    fan_rpm="N/A"
+    for f in /sys/devices/platform/asus-nb-wmi/hwmon/hwmon*/fan1_input /sys/class/hwmon/hwmon*/fan1_input; do
+        if [ -r "$f" ]; then
+            read -r fr < "$f"
+            fan_rpm="${fr} RPM"
             break
-            ;;
-    esac
-done
+        fi
+    done
 
-mem_line=$(awk '/MemTotal:/ {t=$2} /MemAvailable:/ {a=$2} END {printf "%.1f/%.1fG", (t-a)/1048576, t/1048576}' /proc/meminfo)
+    bat="N/A"; bstat="AC"; bthresh="?"
+    for b in /sys/class/power_supply/BAT*; do
+        [ -r "$b/capacity" ] || continue
+        read -r bat < "$b/capacity"
+        read -r bstat < "$b/status"
+        [ -r "$b/charge_control_end_threshold" ] && read -r bthresh < "$b/charge_control_end_threshold"
+        break
+    done
 
-bat="N/A"
-bstat="AC"
-for b in /sys/class/power_supply/BAT*; do
-    [ -r "$b/capacity" ] || continue
-    read -r bat < "$b/capacity"
-    read -r bstat < "$b/status"
-    break
-done
+    gov=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo "N/A")
+    epp=$(cat /sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference 2>/dev/null || echo "N/A")
+    prof=$(cat /sys/firmware/acpi/platform_profile 2>/dev/null || echo "N/A")
+}
 
-vol_raw=$(wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null)
-vol=$(awk -v s="$vol_raw" 'BEGIN{split(s,a," "); printf "%d%%", a[2]*100}')
-case "$vol_raw" in
-    *MUTED*) vol="${vol} (M)" ;;
-esac
+get_mem() {
+    mem_line=$(awk '/MemTotal:/ {t=$2} /MemAvailable:/ {a=$2} END {printf "%.1f/%.1f GiB (avail %.1f GiB)", (t-a)/1048576, t/1048576, a/1048576}' /proc/meminfo)
+    mem_short=$(awk '/MemTotal:/ {t=$2} /MemAvailable:/ {a=$2} END {printf "%.1f/%.1fG", (t-a)/1048576, t/1048576}' /proc/meminfo)
+    zram_line=$(awk '/\/dev\/zram0/ {printf "%.0fM / %.0fM", $4/1024, $3/1024}' /proc/swaps)
+    swap_line=$(awk '/\/swapfile/ {printf "%.0fM / %.0fM", $4/1024, $3/1024}' /proc/swaps)
+}
 
 now=$(LC_TIME=C date +"%H:%M • %a %d %b")
-body="Net: $net_str
-DNS: $dns_list | $vpn_str
-CPU: $temp_c | RAM: $mem_line | Vol: $vol
-Bat: ${bat}% ($bstat)"
 
-notify-send -a "Status Sistem" -r 999 -t 5500 "$now" "$body"
+case "$mode" in
+    power)
+        get_power
+        body="CPU: $temp_c | Fan: $fan_rpm
+Bat: ${bat}% ($bstat, limit ${bthresh}%)
+Gov: $gov | EPP: $epp
+Profile: $prof"
+        notify-send -a "Status Power" -r 999 -t 5500 "Power & Thermal ($now)" "$body"
+        ;;
+    net)
+        get_net
+        body="Interface: $net_str
+DNS: $dns_list
+$vpn_str"
+        notify-send -a "Status Jaringan" -r 999 -t 5500 "Network ($now)" "$body"
+        ;;
+    mem)
+        get_mem
+        body="RAM: $mem_line
+ZRAM: ${zram_line:-nonaktif}
+Swapfile: ${swap_line:-nonaktif}"
+        notify-send -a "Status Memori" -r 999 -t 5500 "Memory & Swap ($now)" "$body"
+        ;;
+    *)
+        get_net
+        get_power
+        get_mem
+        vol_raw=$(wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null)
+        vol=$(awk -v s="$vol_raw" 'BEGIN{split(s,a," "); printf "%d%%", a[2]*100}')
+        case "$vol_raw" in
+            *MUTED*) vol="${vol} (M)" ;;
+        esac
+        body="Net: $net_str
+DNS: $dns_list | $vpn_str
+CPU: $temp_c | RAM: $mem_short | Vol: $vol
+Bat: ${bat}% ($bstat)"
+        notify-send -a "Status Sistem" -r 999 -t 5500 "$now" "$body"
+        ;;
+esac

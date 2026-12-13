@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CHORD_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/labwc/keychords.tsv"
+if [[ ! -r "${CHORD_FILE}" ]]; then
+  notify-send -u critical -t 4000 "Keychord" "File ${CHORD_FILE} tidak ditemukan."
+  exit 1
+fi
+
+declare -A CHORD_GROUPS=()
+declare -A LABELS=()
+declare -A CMDS=()
+declare -a SEQS=()
+
+while IFS=$'\t' read -r col1 col2 col3 col4; do
+  [[ -z "${col1}" ]] && continue
+  if [[ "${col1}" == "#group" ]]; then
+    CHORD_GROUPS["${col2}"]="${col3}"
+    continue
+  fi
+  [[ "${col1}" == \#* ]] && continue
+  SEQS+=("${col1}")
+  LABELS["${col1}"]="${col3}"
+  CMDS["${col1}"]="${col4}"
+done < "${CHORD_FILE}"
+
+C_RESET=$'\033[0m'
+C_BOLD=$'\033[1m'
+C_DIM=$'\033[2m'
+C_ACCENT=$'\033[36m'
+C_KEY=$'\033[1;33m'
+C_BRANCH=$'\033[1;34m'
+C_WARN=$'\033[1;31m'
+
+cleanup() {
+  printf '\033[?25h'
+}
+trap cleanup EXIT
+printf '\033[?25l'
+
+prefix=""
+notice=""
+
+format_breadcrumb() {
+  local p="$1"
+  local out="Super+Space"
+  local cur=""
+  local i ch gname
+  for ((i = 0; i < ${#p}; i++)); do
+    ch="${p:i:1}"
+    cur+="${ch}"
+    gname="${CHORD_GROUPS[${cur}]:-}"
+    if [[ -n "${gname}" ]]; then
+      out+=" ${C_DIM}❯${C_RESET} ${C_ACCENT}${ch}${C_RESET} ${C_DIM}(${gname})${C_RESET}"
+    else
+      out+=" ${C_DIM}❯${C_RESET} ${C_ACCENT}${ch}${C_RESET}"
+    fi
+  done
+  printf '%s' "${out}"
+}
+
+render_menu() {
+  local p="$1"
+  local plen=${#p}
+  local -A next_branches=()
+  local -A next_leaves=()
+  local seq ch rest
+
+  for seq in "${SEQS[@]}"; do
+    [[ "${seq}" == "${p}"* ]] || continue
+    rest="${seq:${plen}}"
+    [[ -z "${rest}" ]] && continue
+    ch="${rest:0:1}"
+    if [[ ${#rest} -eq 1 ]]; then
+      next_leaves["${ch}"]="${LABELS[${seq}]}"
+    else
+      if [[ -n "${CHORD_GROUPS[${p}${ch}]:-}" ]]; then
+        next_branches["${ch}"]="+${CHORD_GROUPS[${p}${ch}]}"
+      else
+        next_branches["${ch}"]="+Submenu"
+      fi
+    fi
+  done
+
+  local -a keys=()
+  local k
+  for k in "${!next_branches[@]}" "${!next_leaves[@]}"; do
+    keys+=("${k}")
+  done
+  mapfile -t keys < <(printf '%s\n' "${keys[@]}" | sort -u)
+
+  printf '\033[H\033[2J'
+  printf ' %s%s%s\n' "${C_BOLD}" "$(format_breadcrumb "${p}")" "${C_RESET}"
+  printf ' %s────────────────────────────────────────────────────────────────────────%s\n' "${C_DIM}" "${C_RESET}"
+
+  local i=0
+  local total=${#keys[@]}
+  local col_txt
+  for k in "${keys[@]}"; do
+    if [[ -n "${next_branches[${k}]:-}" ]]; then
+      col_txt=$(printf ' %s[%s]%s %s%-31s%s' "${C_KEY}" "${k}" "${C_RESET}" "${C_BRANCH}" "${next_branches[${k}]:0:31}" "${C_RESET}")
+    else
+      col_txt=$(printf ' %s[%s]%s %-31s' "${C_KEY}" "${k}" "${C_RESET}" "${next_leaves[${k}]:0:31}")
+    fi
+    printf '%s' "${col_txt}"
+    i=$((i + 1))
+    if (( i % 2 == 0 )) || (( i == total )); then
+      printf '\n'
+    else
+      printf ' '
+    fi
+  done
+
+  printf ' %s────────────────────────────────────────────────────────────────────────%s\n' "${C_DIM}" "${C_RESET}"
+  if [[ -n "${notice}" ]]; then
+    printf ' %s%s%s\n' "${C_WARN}" "${notice}" "${C_RESET}"
+  fi
+  printf ' %sKetuk tombol langsung (tanpa Enter)  |  Backspace: Kembali  |  Esc: Batal  |  ?: Bantuan%s\n' "${C_DIM}" "${C_RESET}"
+}
+
+has_children() {
+  local p="$1"
+  local seq
+  for seq in "${SEQS[@]}"; do
+    if [[ "${seq}" == "${p}"* && "${seq}" != "${p}" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+while true; do
+  render_menu "${prefix}"
+  notice=""
+
+  IFS= read -rsn1 key || exit 0
+
+  # Tangani Esc atau escape sequence (panah, F-key, dll.) -> batal
+  if [[ "${key}" == $'\x1b' ]]; then
+    read -rsn2 -t 0.02 _ || true
+    exit 0
+  fi
+
+  # Backspace -> kembali 1 tingkat (atau keluar jika di root)
+  if [[ "${key}" == $'\x7f' || "${key}" == $'\x08' ]]; then
+    if [[ -n "${prefix}" ]]; then
+      prefix="${prefix:0:${#prefix}-1}"
+      continue
+    else
+      exit 0
+    fi
+  fi
+
+  # ? -> buka cheat-sheet keychord di fuzzel
+  if [[ "${key}" == "?" ]]; then
+    PATH="$HOME/.local/bin:$PATH" setsid -f /home/yusrTix/.local/bin/show-keys --chords </dev/null >/dev/null 2>&1
+    exit 0
+  fi
+
+  # Normalisasi huruf besar ke kecil
+  key="${key,,}"
+  [[ "${key}" =~ ^[a-z0-9]$ ]] || {
+    notice="Tombol tidak valid. Gunakan huruf/angka sesuai daftar."
+    continue
+  }
+
+  candidate="${prefix}${key}"
+  if [[ -n "${CMDS[${candidate}]:-}" ]]; then
+    cmd="${CMDS[${candidate}]}"
+    # Jeda singkat 0.15s agar jendela tui-chord menutup sebelum grim/slurp/fuzzel berjalan
+    PATH="$HOME/.local/bin:$PATH" setsid -f sh -c 'sleep 0.15; exec sh -c "$1"' _ "${cmd}" </dev/null >/dev/null 2>&1
+    exit 0
+  elif has_children "${candidate}"; then
+    prefix="${candidate}"
+  else
+    notice="Tidak ada aksi untuk [${key}] pada cabang ini."
+  fi
+done

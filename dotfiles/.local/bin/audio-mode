@@ -1,28 +1,39 @@
 #!/bin/sh
+mode="${1:-toggle}"
 wp=$(wpctl status 2>/dev/null)
 
-case "$wp" in
-    *"* "*"effect_input.audiophile_eq"*)
-        sinks=$(printf '%s\n' "$wp" | awk '/├─ Sinks:/,/├─ Sources:/ {if ($0 ~ /[0-9]+\./) print}')
-        target=$(printf '%s\n' "$sinks" | grep -vi 'Built-in Audio' | head -n1)
-        [ -z "$target" ] && target=$(printf '%s\n' "$sinks" | head -n1)
-        if [ -n "$target" ]; then
-            id=${target%%.*}
-            id=${id##*[!0-9]}
-            name=${target#*. }
-            name=${name%%\[*}
-            name=${name%"${name##*[![:space:]]}"}
-            wpctl set-default "$id"
-            notify-send -r 993 -t 3000 "Mode Audio: Direct" "Sink: $name"
-        fi
-        ;;
+set_direct() {
+    sinks=$(printf '%s\n' "$wp" | awk '/├─ Sinks:/,/├─ Sources:/ {if ($0 ~ /[0-9]+\./) print}')
+    target=$(printf '%s\n' "$sinks" | grep -viE 'Built-in Audio|effect_input\.audiophile_eq' | head -n1)
+    [ -z "$target" ] && target=$(printf '%s\n' "$sinks" | grep -vi 'effect_input\.audiophile_eq' | head -n1)
+    if [ -n "$target" ]; then
+        id=${target%%.*}
+        id=${id##*[!0-9]}
+        name=${target#*. }
+        name=${name%%\[*}
+        name=${name%"${name##*[![:space:]]}"}
+        wpctl set-default "$id"
+        notify-send -r 993 -t 3000 "Mode Audio: Direct" "Sink: $name"
+    fi
+}
+
+set_eq() {
+    line=$(printf '%s\n' "$wp" | grep -m1 'effect_input\.audiophile_eq.*\[Audio/Sink\]')
+    if [ -n "$line" ]; then
+        id=${line%%.*}
+        id=${id##*[!0-9]}
+        wpctl set-default "$id"
+        notify-send -r 993 -t 3000 "Mode Audio: Audiophile EQ" "Harman Target EQ Aktif"
+    fi
+}
+
+case "$mode" in
+    eq) set_eq ;;
+    direct) set_direct ;;
     *)
-        line=$(printf '%s\n' "$wp" | grep -m1 'effect_input\.audiophile_eq.*\[Audio/Sink\]')
-        if [ -n "$line" ]; then
-            id=${line%%.*}
-            id=${id##*[!0-9]}
-            wpctl set-default "$id"
-            notify-send -r 993 -t 3000 "Mode Audio: Audiophile EQ" "Harman Target EQ Aktif"
-        fi
+        case "$wp" in
+            *"* "*"effect_input.audiophile_eq"*) set_direct ;;
+            *) set_eq ;;
+        esac
         ;;
 esac

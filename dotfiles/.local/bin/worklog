@@ -3,8 +3,14 @@ LOG_DIR="$HOME/notes"
 mkdir -p "$LOG_DIR"
 LOG_FILE="$LOG_DIR/worklog-$(date +'%Y-%m').md"
 
-entry=$(printf '> Salin Rekap Hari Ini\n> Buka Worklog (Micro)' | fuzzel --dmenu --prompt="Worklog ❯ " --width=58 --lines=2)
-[ -z "$entry" ] && exit 0
+case "${1:-}" in
+    open)  entry="> Buka Worklog (Micro)" ;;
+    recap) entry="> Salin Rekap Hari Ini" ;;
+    *)
+        entry=$(printf '> Salin Rekap Hari Ini\n> Buka Worklog (Micro)' | fuzzel --dmenu --prompt="Worklog ❯ " --width=58 --lines=2)
+        [ -z "$entry" ] && exit 0
+        ;;
+esac
 
 today=$(date +'%Y-%m-%d')
 

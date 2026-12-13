@@ -1,9 +1,12 @@
 bluetoothd
 chronyd
 dbus
+dnscrypt-proxy
+earlyoom
 logind
 modules
 NetworkManager
+snooze-weekly
 thermald
 tlp
 ufw

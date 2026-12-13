@@ -2,8 +2,48 @@
 set -euo pipefail
 
 STATE="/tmp/quick-timer.state"
+ARG="${1:-}"
 
-if [ -f "$STATE" ]; then
+stop_active_timer() {
+    if [ -f "$STATE" ]; then
+        IFS=$'\t' read -r end_ep label tpid < "$STATE" || true
+        if [ -n "${tpid:-}" ] && kill -0 "$tpid" 2>/dev/null; then
+            pkill -P "$tpid" 2>/dev/null || true
+            kill "$tpid" 2>/dev/null || true
+        fi
+        rm -f "$STATE"
+        printf '%s' "${label:-}"
+        return 0
+    fi
+    return 1
+}
+
+case "$ARG" in
+    cancel|stop)
+        if lbl=$(stop_active_timer) && [ -n "$lbl" ]; then
+            notify-send -r 975 -t 2500 "Quick Timer" "Timer ($lbl) dibatalkan."
+        else
+            notify-send -r 975 -t 2500 "Quick Timer" "Tidak ada timer aktif."
+        fi
+        exit 0
+        ;;
+    status)
+        if [ -f "$STATE" ]; then
+            IFS=$'\t' read -r end_ep label tpid < "$STATE" || true
+            if [ -n "${tpid:-}" ] && kill -0 "$tpid" 2>/dev/null; then
+                rem=$((end_ep - $(date +%s)))
+                [ "$rem" -lt 0 ] && rem=0
+                notify-send -r 975 -t 3500 "Quick Timer" "Sisa waktu: $(printf '%02d:%02d' $((rem/60)) $((rem%60))) ($label)"
+                exit 0
+            fi
+            rm -f "$STATE"
+        fi
+        notify-send -r 975 -t 2500 "Quick Timer" "Tidak ada timer aktif."
+        exit 0
+        ;;
+esac
+
+if [ -z "$ARG" ] && [ -f "$STATE" ]; then
     IFS=$'\t' read -r end_ep label tpid < "$STATE" || true
     if [ -n "${tpid:-}" ] && kill -0 "$tpid" 2>/dev/null; then
         now=$(date +%s)
@@ -23,10 +63,14 @@ if [ -f "$STATE" ]; then
     rm -f "$STATE"
 fi
 
-choice=$(printf '5m  (Break Singkat)\n15m (Review Tiket)\n25m (Pomodoro)\n45m (Deep Work)' | fuzzel --dmenu --prompt="Timer (menit / preset) ❯ " --width=36 --lines=4 || true)
-[ -z "$choice" ] && exit 0
-
-mins="${choice%%[^0-9]*}"
+if [[ "$ARG" =~ ^[0-9]+$ ]] && [ "$ARG" -gt 0 ]; then
+    stop_active_timer >/dev/null 2>&1 || true
+    mins="$ARG"
+else
+    choice=$(printf '5m  (Break Singkat)\n15m (Review Tiket)\n25m (Pomodoro)\n45m (Deep Work)' | fuzzel --dmenu --prompt="Timer (menit / preset) ❯ " --width=36 --lines=4 || true)
+    [ -z "$choice" ] && exit 0
+    mins="${choice%%[^0-9]*}"
+fi
 [ -z "$mins" ] && exit 0
 [ "$mins" -le 0 ] 2>/dev/null && exit 0
 
