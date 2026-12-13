@@ -1,90 +1,136 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use autodie;
+use IPC::Open2;
+use POSIX qw(setsid);
 
-STATE="/tmp/quick-timer.state"
-ARG="${1:-}"
+my $state_file = '/tmp/quick-timer.state';
+my $arg        = $ARGV[0] // '';
 
-stop_active_timer() {
-    if [ -f "$STATE" ]; then
-        IFS=$'\t' read -r end_ep label tpid < "$STATE" || true
-        if [ -n "${tpid:-}" ] && kill -0 "$tpid" 2>/dev/null; then
-            pkill -P "$tpid" 2>/dev/null || true
-            kill "$tpid" 2>/dev/null || true
-        fi
-        rm -f "$STATE"
-        printf '%s' "${label:-}"
-        return 0
-    fi
-    return 1
+sub read_state {
+    return () unless -f $state_file;
+    CORE::open my $fh, '<', $state_file or return ();
+    my $line = <$fh>;
+    CORE::close $fh;
+    return () unless defined $line;
+    chomp $line;
+    my ($end_ep, $label, $tpid) = split /\t/, $line, 3;
+    return ($end_ep // 0, $label // '', $tpid // 0);
 }
 
-case "$ARG" in
-    cancel|stop)
-        if lbl=$(stop_active_timer) && [ -n "$lbl" ]; then
-            notify-send -r 975 -t 2500 "Quick Timer" "Timer ($lbl) dibatalkan."
-        else
-            notify-send -r 975 -t 2500 "Quick Timer" "Tidak ada timer aktif."
-        fi
-        exit 0
-        ;;
-    status)
-        if [ -f "$STATE" ]; then
-            IFS=$'\t' read -r end_ep label tpid < "$STATE" || true
-            if [ -n "${tpid:-}" ] && kill -0 "$tpid" 2>/dev/null; then
-                rem=$((end_ep - $(date +%s)))
-                [ "$rem" -lt 0 ] && rem=0
-                notify-send -r 975 -t 3500 "Quick Timer" "Sisa waktu: $(printf '%02d:%02d' $((rem/60)) $((rem%60))) ($label)"
-                exit 0
-            fi
-            rm -f "$STATE"
-        fi
-        notify-send -r 975 -t 2500 "Quick Timer" "Tidak ada timer aktif."
-        exit 0
-        ;;
-esac
+sub stop_active_timer {
+    my (undef, $label, $tpid) = read_state();
+    return '' unless defined $tpid;
+    if ($tpid =~ /^\d+$/ && $tpid > 0 && kill(0, $tpid)) {
+        CORE::system('pkill', '-P', $tpid);
+        CORE::kill 'TERM', $tpid;
+    }
+    unlink $state_file if -e $state_file;
+    return $label;
+}
 
-if [ -z "$ARG" ] && [ -f "$STATE" ]; then
-    IFS=$'\t' read -r end_ep label tpid < "$STATE" || true
-    if [ -n "${tpid:-}" ] && kill -0 "$tpid" 2>/dev/null; then
-        now=$(date +%s)
-        rem=$((end_ep - now))
-        [ "$rem" -lt 0 ] && rem=0
-        mm=$((rem / 60))
-        ss=$((rem % 60))
-        act=$(printf 'Sisa Waktu: %02d:%02d (%s)\nBatalkan Timer\nTutup' "$mm" "$ss" "$label" | fuzzel --dmenu --prompt="Timer Aktif ❯ " --width=44 --lines=3 || true)
-        if [ "$act" = "Batalkan Timer" ]; then
-            pkill -P "$tpid" 2>/dev/null || true
-            kill "$tpid" 2>/dev/null || true
-            rm -f "$STATE"
-            notify-send -r 975 -t 2500 "Quick Timer" "Timer ($label) dibatalkan."
-        fi
-        exit 0
-    fi
-    rm -f "$STATE"
-fi
+if ($arg eq 'cancel' || $arg eq 'stop') {
+    my $lbl = stop_active_timer();
+    if ($lbl ne '') {
+        system('notify-send', '-r', '975', '-t', '2500', 'Quick Timer', "Timer ($lbl) dibatalkan.");
+    } else {
+        system('notify-send', '-r', '975', '-t', '2500', 'Quick Timer', 'Tidak ada timer aktif.');
+    }
+    exit 0;
+} elsif ($arg eq 'status') {
+    if (-f $state_file) {
+        my ($end_ep, $label, $tpid) = read_state();
+        if ($tpid =~ /^\d+$/ && $tpid > 0 && kill(0, $tpid)) {
+            my $rem = $end_ep - time();
+            $rem = 0 if $rem < 0;
+            my $fmt = sprintf('%02d:%02d', int($rem / 60), $rem % 60);
+            system('notify-send', '-r', '975', '-t', '3500', 'Quick Timer', "Sisa waktu: $fmt ($label)");
+            exit 0;
+        }
+        unlink $state_file if -e $state_file;
+    }
+    system('notify-send', '-r', '975', '-t', '2500', 'Quick Timer', 'Tidak ada timer aktif.');
+    exit 0;
+}
 
-if [[ "$ARG" =~ ^[0-9]+$ ]] && [ "$ARG" -gt 0 ]; then
-    stop_active_timer >/dev/null 2>&1 || true
-    mins="$ARG"
-else
-    choice=$(printf '5m  (Break Singkat)\n15m (Review Tiket)\n25m (Pomodoro)\n45m (Deep Work)' | fuzzel --dmenu --prompt="Timer (menit / preset) ❯ " --width=36 --lines=4 || true)
-    [ -z "$choice" ] && exit 0
-    mins="${choice%%[^0-9]*}"
-fi
-[ -z "$mins" ] && exit 0
-[ "$mins" -le 0 ] 2>/dev/null && exit 0
+if ($arg eq '' && -f $state_file) {
+    my ($end_ep, $label, $tpid) = read_state();
+    if ($tpid =~ /^\d+$/ && $tpid > 0 && kill(0, $tpid)) {
+        my $rem = $end_ep - time();
+        $rem = 0 if $rem < 0;
+        my $mm = int($rem / 60);
+        my $ss = $rem % 60;
+        my $menu = sprintf("Sisa Waktu: %02d:%02d (%s)\nBatalkan Timer\nTutup\n", $mm, $ss, $label);
+        my $act = '';
+        {
+            my ($out_fh, $in_fh);
+            my $pid = eval { open2($out_fh, $in_fh, 'fuzzel', '--dmenu', '--prompt=Timer Aktif ❯ ', '--width=44', '--lines=3') };
+            if ($pid) {
+                print {$in_fh} $menu;
+                CORE::close $in_fh;
+                local $/;
+                $act = <$out_fh> // '';
+                CORE::close $out_fh;
+                waitpid($pid, 0);
+                chomp $act;
+            }
+        }
+        if ($act eq 'Batalkan Timer') {
+            stop_active_timer();
+            system('notify-send', '-r', '975', '-t', '2500', 'Quick Timer', "Timer ($label) dibatalkan.");
+        }
+        exit 0;
+    }
+    unlink $state_file if -e $state_file;
+}
 
-secs=$((mins * 60))
-label="${mins} menit"
-end_ep=$(($(date +%s) + secs))
+my $mins = 0;
+if ($arg =~ /^\d+$/ && $arg > 0) {
+    stop_active_timer();
+    $mins = int($arg);
+} else {
+    my $choice = '';
+    {
+        my ($out_fh, $in_fh);
+        my $pid = eval { open2($out_fh, $in_fh, 'fuzzel', '--dmenu', '--prompt=Timer (menit / preset) ❯ ', '--width=36', '--lines=4') };
+        exit 0 unless $pid;
+        print {$in_fh} "5m  (Break Singkat)\n15m (Review Tiket)\n25m (Pomodoro)\n45m (Deep Work)\n";
+        CORE::close $in_fh;
+        local $/;
+        $choice = <$out_fh> // '';
+        CORE::close $out_fh;
+        waitpid($pid, 0);
+        chomp $choice;
+    }
+    exit 0 if $choice eq '';
+    $mins = int($1) if $choice =~ /^(\d+)/;
+}
 
-nohup bash -c '
-    sleep "$1"
-    rm -f "$2"
-    notify-send -u critical -t 0 -a "Quick Timer" "Waktu Habis ($3)" "Klik untuk menutup pengingat ini"
-    pw-play /usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga >/dev/null 2>&1 &
-' _ "$secs" "$STATE" "$label" >/dev/null 2>&1 &
+exit 0 unless $mins > 0;
+my $secs   = $mins * 60;
+my $label  = "$mins menit";
+my $end_ep = time() + $secs;
 
-bg_pid=$!
-printf '%s\t%s\t%s\n' "$end_ep" "$label" "$bg_pid" > "$STATE"
-notify-send -r 975 -t 3000 "Quick Timer" "Hitung mundur $label dimulai"
+my $bg_pid = fork();
+die "fork failed: $!" unless defined $bg_pid;
+if ($bg_pid == 0) {
+    setsid();
+    open STDIN, '<', '/dev/null';
+    open STDOUT, '>', '/dev/null';
+    open STDERR, '>', '/dev/null';
+    sleep $secs;
+    unlink $state_file if -e $state_file;
+    CORE::system('notify-send', '-u', 'critical', '-t', '0', '-a', 'Quick Timer', "Waktu Habis ($label)", 'Klik untuk menutup pengingat ini');
+    my $snd = CORE::fork();
+    if (defined $snd && $snd == 0) {
+        { exec 'pw-play', '/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga'; }
+        POSIX::_exit(1);
+    }
+    POSIX::_exit(0);
+}
+
+open my $sfh, '>', $state_file;
+print {$sfh} "$end_ep\t$label\t$bg_pid\n";
+close $sfh;
+system('notify-send', '-r', '975', '-t', '3000', 'Quick Timer', "Hitung mundur $label dimulai");

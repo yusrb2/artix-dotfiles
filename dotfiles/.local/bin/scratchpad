@@ -1,6 +1,11 @@
-#!/bin/sh
-if command -v tmux >/dev/null 2>&1; then
-    exec footclient --app-id=scratchpad -e tmux new-session -A -s scratch
-else
-    exec footclient --app-id=scratchpad
-fi
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use autodie;
+
+for my $dir (split /:/, ($ENV{PATH} // '')) {
+    if (-x "$dir/tmux") {
+        exec 'footclient', '--app-id=scratchpad', '-e', 'tmux', 'new-session', '-A', '-s', 'scratch';
+    }
+}
+exec 'footclient', '--app-id=scratchpad';

@@ -1,19 +1,41 @@
-#!/bin/sh
-STATE="/tmp/caffeine.active"
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use autodie;
+use POSIX qw(setsid);
 
-if [ -f "$STATE" ]; then
-    rm -f "$STATE"
-    if [ ! -f "/tmp/focus-mode.active" ] && ! pgrep -u "$USER" -x swayidle >/dev/null 2>&1; then
-        setsid -f swayidle -w \
-            timeout 300 'gtklock -d' \
-            timeout 600 'wlopm --off *' resume 'wlopm --on *' \
-            timeout 900 'loginctl suspend' \
-            before-sleep 'gtklock -d' \
-            after-resume 'wlopm --on *' </dev/null >/dev/null 2>&1
-    fi
-    notify-send -r 985 -t 3000 "Caffeine: NONAKTIF" "Auto-lock & suspend kembali aktif"
-else
-    touch "$STATE"
-    pkill -u "$USER" -x swayidle 2>/dev/null || true
-    notify-send -r 985 -t 3000 "Caffeine: AKTIF" "Auto-lock & suspend dijeda (swayidle berhenti)"
-fi
+my $state = '/tmp/caffeine.active';
+
+sub swayidle_running {
+    return CORE::system('pgrep', '-u', ($ENV{USER} // 'yusrTix'), '-x', 'swayidle') == 0;
+}
+
+if (-f $state) {
+    unlink $state;
+    if (!-f '/tmp/focus-mode.active' && !swayidle_running()) {
+        my $pid = CORE::fork();
+        if (defined $pid && $pid == 0) {
+            setsid();
+            CORE::open STDIN, '<', '/dev/null';
+            CORE::open STDOUT, '>', '/dev/null';
+            CORE::open STDERR, '>', '/dev/null';
+            {
+                exec 'swayidle', '-w',
+                    'timeout', '300', 'gtklock -d',
+                    'timeout', '600', 'wlopm --off *', 'resume', 'wlopm --on *',
+                    'timeout', '900', 'loginctl suspend',
+                    'before-sleep', 'gtklock -d',
+                    'after-resume', 'wlopm --on *';
+            }
+            POSIX::_exit(1);
+        }
+    }
+    system('notify-send', '-r', '985', '-t', '3000', 'Caffeine: NONAKTIF', 'Auto-lock & suspend kembali aktif');
+} else {
+    open my $fh, '>', $state;
+    close $fh;
+    {
+        CORE::system('pkill', '-u', ($ENV{USER} // 'yusrTix'), '-x', 'swayidle');
+    }
+    system('notify-send', '-r', '985', '-t', '3000', 'Caffeine: AKTIF', 'Auto-lock & suspend dijeda (swayidle berhenti)');
+}

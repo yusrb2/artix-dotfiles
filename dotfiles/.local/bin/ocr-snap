@@ -1,17 +1,72 @@
-#!/bin/sh
-if ! command -v tesseract >/dev/null 2>&1; then
-    notify-send -u normal -r 987 -t 4000 "OCR Snap" "Pasang tesseract: sudo pacman -S tesseract tesseract-data-eng"
-    exit 1
-fi
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use autodie;
+use IPC::Open2;
 
-geom=$(slurp 2>/dev/null)
-[ -z "$geom" ] && exit 0
+sub has_bin {
+    my ($name) = @_;
+    for my $d (split /:/, ($ENV{PATH} // '')) {
+        return 1 if -x "$d/$name";
+    }
+    return 0;
+}
 
-txt=$(grim -g "$geom" - | tesseract stdin stdout --psm 6 2>/dev/null | sed '/^[[:space:]]*$/d')
-if [ -n "$txt" ]; then
-    printf '%s' "$txt" | wl-copy
-    preview=$(printf '%s' "$txt" | head -n 3 | tr '\n' ' ')
-    notify-send -r 987 -t 4500 "OCR Disalin" "$preview"
-else
-    notify-send -r 987 -t 2500 "OCR Snap" "Tidak ada teks terdeteksi"
-fi
+if (!has_bin('tesseract')) {
+    system('notify-send', '-u', 'normal', '-r', '987', '-t', '4000', 'OCR Snap', 'Pasang tesseract: sudo pacman -S tesseract tesseract-data-eng');
+    exit 1;
+}
+
+my $geom = '';
+{
+    if (CORE::open my $sfh, '-|', 'slurp') {
+        local $/;
+        $geom = <$sfh> // '';
+        CORE::close $sfh;
+    }
+}
+chomp $geom;
+exit 0 if $geom eq '';
+
+my $png = '';
+{
+    if (CORE::open my $gfh, '-|', 'grim', '-g', $geom, '-') {
+        binmode $gfh, ':raw';
+        local $/;
+        $png = <$gfh> // '';
+        CORE::close $gfh;
+    }
+}
+exit 0 if $png eq '';
+
+my $txt = '';
+{
+    my ($out_fh, $in_fh);
+    my $pid = eval { open2($out_fh, $in_fh, 'tesseract', 'stdin', 'stdout', '--psm', '6') };
+    if ($pid) {
+        binmode $in_fh, ':raw';
+        print {$in_fh} $png;
+        CORE::close $in_fh;
+        while (my $line = <$out_fh>) {
+            next if $line =~ /^\s*$/;
+            $txt .= $line;
+        }
+        CORE::close $out_fh;
+        waitpid($pid, 0);
+    }
+}
+
+if ($txt ne '') {
+    {
+        if (CORE::open my $wfh, '|-', 'wl-copy') {
+            print {$wfh} $txt;
+            CORE::close $wfh;
+        }
+    }
+    my @first3 = split /\n/, $txt;
+    @first3 = @first3[0 .. ($#first3 > 2 ? 2 : $#first3)];
+    my $preview = join(' ', @first3);
+    system('notify-send', '-r', '987', '-t', '4500', 'OCR Disalin', $preview);
+} else {
+    system('notify-send', '-r', '987', '-t', '2500', 'OCR Snap', 'Tidak ada teks terdeteksi');
+}

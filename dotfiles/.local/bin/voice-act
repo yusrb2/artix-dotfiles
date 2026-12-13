@@ -1,1213 +1,1191 @@
-#!/usr/bin/env bash
-export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
-export LANG="${LANG:-C.UTF-8}"
-export AI_PROVIDER="${AI_PROVIDER:-pollinations}"
-export AI_ROTATE_PROVIDERS="${AI_ROTATE_PROVIDERS:-pollinations,powerbrain,kilocode}"
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use autodie;
+use File::Basename qw(basename);
+use File::Path qw(make_path);
+use POSIX qw(setsid);
+use Time::HiRes qw(usleep);
 
-PID_FILE="/dev/shm/voice-act.pid"
-AI_FLAG_FILE="/dev/shm/voice-act.ai"
-APPS_CACHE="/dev/shm/voice-apps.cache"
-RAW_WAV="/dev/shm/voice-act-raw.wav"
-CLEAN_WAV="/dev/shm/voice-act-clean.wav"
-PORT=8178
-MODEL="$HOME/.local/share/whisper/ggml-small-q5_1.bin"
-[ ! -f "$MODEL" ] && MODEL="$HOME/.local/share/whisper/ggml-base.bin"
+my $home = $ENV{HOME} // '/home/yusrTix';
+$ENV{PATH}                = "$home/.local/bin:/usr/local/bin:/usr/bin:/bin:" . ($ENV{PATH} // '');
+$ENV{LANG}              ||= 'C.UTF-8';
+$ENV{AI_PROVIDER}       ||= 'pollinations';
+$ENV{AI_ROTATE_PROVIDERS} ||= 'pollinations,powerbrain,kilocode';
 
-FORCE_AI=0
-PROCESS_FILE=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --ai)
-      FORCE_AI=1 ;;
-    --process-file)
-      shift
-      PROCESS_FILE="${1:-}" ;;
-    --process-file=*)
-      PROCESS_FILE="${1#*=}" ;;
-  esac
-  shift
-done
+my $PID_FILE     = '/dev/shm/voice-act.pid';
+my $AI_FLAG_FILE = '/dev/shm/voice-act.ai';
+my $APPS_CACHE   = '/dev/shm/voice-apps.cache';
+my $RAW_WAV      = '/dev/shm/voice-act-raw.wav';
+my $CLEAN_WAV    = '/dev/shm/voice-act-clean.wav';
+my $PORT         = 8178;
 
-start_server() {
-  if ! pgrep -x whisper-server >/dev/null 2>&1; then
-    nohup nice -n -10 whisper-server -m "$MODEL" \
-      --host 127.0.0.1 --port "$PORT" \
-      -t 2 --audio-ctx 256 -l id -bs 1 -bo 1 --no-timestamps --max-context 0 -et 2.40 -lpt -1.00 -nth 0.65 >/dev/null 2>&1 &
-  fi
+my $MODEL = "$home/.local/share/whisper/ggml-small-q5_1.bin";
+$MODEL    = "$home/.local/share/whisper/ggml-base.bin" unless -f $MODEL;
+
+my $FORCE_AI     = 0;
+my $PROCESS_FILE = '';
+
+while (@ARGV) {
+    my $opt = shift @ARGV;
+    if    ($opt eq '--ai')                 { $FORCE_AI = 1; }
+    elsif ($opt eq '--process-file')       { $PROCESS_FILE = shift @ARGV // ''; }
+    elsif ($opt =~ /^--process-file=(.*)$/) { $PROCESS_FILE = $1; }
 }
 
-ensure_mic() {
-  if ! wpctl status | sed -n '/Sources:/,/Filters:/p' | grep -q '[0-9]\.'; then
-    local cid sid
-    cid=$(wpctl status | grep -oE '[0-9]+\. Built-in Audio.*\[alsa\]' | cut -d. -f1)
-    [ -n "$cid" ] && wpctl set-profile "$cid" 1
-    sid=$(wpctl status | sed -n '/Sources:/,/Filters:/p' | grep -oE '[0-9]+\. Built-in Audio' | cut -d. -f1)
-    [ -n "$sid" ] && wpctl set-default "$sid"
-  fi
-  wpctl set-mute @DEFAULT_AUDIO_SOURCE@ 0 >/dev/null 2>&1
-  wpctl set-volume @DEFAULT_AUDIO_SOURCE@ 1.0 >/dev/null 2>&1
-}
-
-notify_hud() {
-  local timeout_ms="$1" title="$2" body="$3"
-  if [ "${VOICE_DRY_RUN:-0}" -eq 1 ]; then
-    printf 'DRY_RUN_NOTIFY [%s]: %s\n' "$title" "$body"
-    return 0
-  fi
-  notify-send -r 995 -a "voice-hud" -t "$timeout_ms" "$title" "$body" >/dev/null 2>&1 &
-}
-
-urlencode() {
-  awk -v s="$1" 'BEGIN {
-    for (i = 0; i < 256; i++) ord[sprintf("%c", i)] = i
-    out = ""
-    for (i = 1; i <= length(s); i++) {
-      c = substr(s, i, 1)
-      if (c ~ /[a-zA-Z0-9._~-]/) out = out c
-      else if (c == " ") out = out "+"
-      else out = out sprintf("%%%02X", ord[c])
+sub has_bin {
+    my ($name) = @_;
+    for my $d (split /:/, ($ENV{PATH} // '')) {
+        return 1 if -x "$d/$name";
     }
-    print out
-  }'
+    return 0;
 }
 
-launch_terminal() {
-  if [ "${VOICE_DRY_RUN:-0}" -eq 1 ]; then
-    printf 'DRY_RUN_TERMINAL_OPEN: %s\n' "$*"
-    return 0
-  fi
-  for term in footclient foot alacritty kitty wezterm ghostty xfce4-terminal konsole xterm; do
-    if command -v "$term" >/dev/null 2>&1; then
-      nohup "$term" "$@" >/dev/null 2>&1 &
-      return 0
-    fi
-  done
-  return 1
+sub dry_run {
+    return ($ENV{VOICE_DRY_RUN} // 0) == 1;
 }
 
-launch_terminal_cmd() {
-  local shell_cmd="$1" pause="${2:-1}"
-  local final_cmd="$shell_cmd"
-  [ "$pause" -eq 1 ] && final_cmd="$shell_cmd; echo \"\"; read -rp \"Selesai. Tekan Enter untuk menutup...\""
-  if [ "${VOICE_DRY_RUN:-0}" -eq 1 ]; then
-    printf 'DRY_RUN_TERMINAL_CMD: %s\n' "$final_cmd"
-    return 0
-  fi
-  for term in foot alacritty kitty wezterm ghostty xfce4-terminal konsole xterm; do
-    if command -v "$term" >/dev/null 2>&1; then
-      case "$term" in
-        wezterm)
-          nohup "$term" start -- bash -c "$final_cmd" >/dev/null 2>&1 & ;;
-        *)
-          nohup "$term" -e bash -c "$final_cmd" >/dev/null 2>&1 & ;;
-      esac
-      return 0
-    fi
-  done
-  return 1
-}
-
-launch_browser() {
-  if [ "${VOICE_DRY_RUN:-0}" -eq 1 ]; then
-    printf 'DRY_RUN_BROWSER: %s\n' "${1:-default}"
-    return 0
-  fi
-  for br in zen-browser zen firefox librewolf chromium google-chrome-stable brave; do
-    if command -v "$br" >/dev/null 2>&1; then
-      nohup "$br" "$@" >/dev/null 2>&1 &
-      return 0
-    fi
-  done
-  nohup xdg-open "${1:-https://www.google.com}" >/dev/null 2>&1 &
-}
-
-open_dir() {
-  local target="$1"
-  if [ "${VOICE_DRY_RUN:-0}" -eq 1 ]; then
-    printf 'DRY_RUN_DIR: %s\n' "$target"
-    return 0
-  fi
-  mkdir -p "$target" 2>/dev/null
-  for fm in thunar pcmanfm pcmanfm-qt nemo dolphin nautilus; do
-    if command -v "$fm" >/dev/null 2>&1; then
-      nohup "$fm" "$target" >/dev/null 2>&1 &
-      return 0
-    fi
-  done
-  nohup xdg-open "$target" >/dev/null 2>&1 &
-}
-
-AWK_PKEY_FN='
-  function pkey(s,    out, prev, i, ch) {
-    s = tolower(s)
-    gsub(/[^a-z0-9 ]/, " ", s)
-    gsub(/e\y/, "", s)
-    gsub(/[^a-z0-9]/, "", s)
-    gsub(/ph/, "f", s)
-    gsub(/v/, "f", s)
-    gsub(/wh/, "w", s)
-    gsub(/oo|ou/, "u", s)
-    gsub(/ee|ea/, "i", s)
-    gsub(/ai|ay|ey/, "i", s)
-    gsub(/y/, "i", s)
-    gsub(/ck|q/, "k", s)
-    gsub(/ce/, "se", s)
-    gsub(/ci/, "si", s)
-    gsub(/c/, "k", s)
-    gsub(/z/, "s", s)
-    gsub(/b/, "p", s)
-    gsub(/d/, "t", s)
-    gsub(/g/, "k", s)
-    out = ""; prev = ""
-    for (i = 1; i <= length(s); i++) {
-      ch = substr(s, i, 1)
-      if (ch != prev) { out = out ch; prev = ch }
+sub spawn_detached {
+    my (@cmd) = @_;
+    my $pid = CORE::fork();
+    return unless defined $pid;
+    if ($pid == 0) {
+        setsid();
+        CORE::open STDIN, '<', '/dev/null';
+        CORE::open STDOUT, '>', '/dev/null';
+        CORE::open STDERR, '>', '/dev/null';
+        { CORE::exec { $cmd[0] } @cmd; }
+        POSIX::_exit(1);
     }
-    return out
-  }
-'
+    return $pid;
+}
 
-build_apps_cache() {
-  if [ -s "$APPS_CACHE" ] \
-     && [ ! "$HOME/.local/bin/voice-act" -nt "$APPS_CACHE" ] \
-     && [ ! /usr/share/applications -nt "$APPS_CACHE" ] \
-     && { [ ! -d "$HOME/.local/share/applications" ] || [ ! "$HOME/.local/share/applications" -nt "$APPS_CACHE" ]; }; then
-    return 0
-  fi
-
-  local tmp_cache
-  tmp_cache=$(mktemp /dev/shm/voice-apps.XXXXXX) || return 1
-
-  awk "$AWK_PKEY_FN"'
-    function emit(kind, match_name, disp, tflag, cmd,    ln, pk) {
-      ln = tolower(match_name)
-      gsub(/[^a-z0-9 ]/, " ", ln)
-      gsub(/^[[:space:]]+|[[:space:]]+$/, "", ln)
-      gsub(/  +/, " ", ln)
-      pk = pkey(match_name)
-      if (ln != "" && pk != "") {
-        printf "%s\t%s\t%s\t%s\t%s\t%s\n", kind, ln, pk, disp, tflag, cmd
-      }
+sub run_capture {
+    my (@cmd) = @_;
+    my $pid = CORE::open my $fh, '-|';
+    return '' unless defined $pid;
+    if ($pid == 0) {
+        CORE::open STDIN, '<', '/dev/null';
+        CORE::open STDERR, '>', '/dev/null';
+        { CORE::exec { $cmd[0] } @cmd; }
+        POSIX::_exit(1);
     }
-    function flush(    tflag, bin_name) {
-      if (name != "" && exec != "" && nodisp != "true" && hidden != "true") {
-        gsub(/ %[fFuUdDnNickvm]/, "", exec)
-        gsub(/^[[:space:]]+|[[:space:]]+$/, "", exec)
-        if (exec != "foot --server") {
-          tflag = (term == "true" ? "1" : "0")
-          emit("APP", name, name, tflag, exec)
-          split(exec, parts, /[[:space:]]+/)
-          bin_name = parts[1]
-          sub(/^.*\//, "", bin_name)
-          if (bin_name != "" && tolower(bin_name) != tolower(name)) {
-            emit("APP", bin_name, name, tflag, exec)
-          }
+    local $/;
+    my $out = <$fh> // '';
+    CORE::close $fh;
+    return $out;
+}
+
+sub wl_copy_text {
+    my ($txt) = @_;
+    if (CORE::open my $wfh, '|-', 'wl-copy') {
+        print {$wfh} $txt;
+        CORE::close $wfh;
+    }
+}
+
+sub start_server {
+    if (CORE::system('pgrep', '-x', 'whisper-server') != 0) {
+        spawn_detached(
+            'nice', '-n', '-10', 'whisper-server', '-m', $MODEL,
+            '--host', '127.0.0.1', '--port', "$PORT",
+            '-t', '2', '--audio-ctx', '256', '-l', 'id', '-bs', '1', '-bo', '1',
+            '--no-timestamps', '--max-context', '0', '-et', '2.40', '-lpt', '-1.00', '-nth', '0.65',
+        );
+    }
+}
+
+sub ensure_mic {
+    my $wp = run_capture('wpctl', 'status');
+    my $in_src = 0;
+    my $has_src_dev = 0;
+    for my $line (split /\n/, $wp) {
+        $in_src = 1, next if $line =~ /Sources:/;
+        $in_src = 0, last if $in_src && $line =~ /Filters:/;
+        $has_src_dev = 1 if $in_src && $line =~ /\d+\./;
+    }
+    if (!$has_src_dev) {
+        if ($wp =~ /(\d+)\.\s+Built-in Audio.*\[alsa\]/) {
+            CORE::system('wpctl', 'set-profile', $1, '1');
+            $wp = run_capture('wpctl', 'status');
         }
-      }
-      name=""; exec=""; term=""; nodisp=""; hidden=""; in_entry=0
-    }
-    BEGINFILE { flush() }
-    /^\[Desktop Entry\]/ { in_entry=1; next }
-    /^\[/ { in_entry=0; next }
-    !in_entry { next }
-    /^Name=/ { if (name == "") { sub(/^Name=/, ""); name=$0 } }
-    /^Exec=/ { if (exec == "") { sub(/^Exec=/, ""); exec=$0 } }
-    /^Terminal=/ { sub(/^Terminal=/, ""); term=tolower($0) }
-    /^NoDisplay=/ { sub(/^NoDisplay=/, ""); nodisp=tolower($0) }
-    /^Hidden=/ { sub(/^Hidden=/, ""); hidden=tolower($0) }
-    END {
-      flush()
-      emit("WEB", "wikipedia", "Wikipedia", "0", "https://id.wikipedia.org")
-      emit("WEB", "whatsapp", "WhatsApp Web", "0", "https://web.whatsapp.com")
-      emit("WEB", "wa", "WhatsApp Web", "0", "https://web.whatsapp.com")
-      emit("WEB", "youtube", "YouTube", "0", "https://youtube.com")
-      emit("WEB", "github", "GitHub", "0", "https://github.com")
-      emit("WEB", "gmail", "Gmail", "0", "https://mail.google.com")
-      emit("WEB", "chatgpt", "ChatGPT", "0", "https://chatgpt.com")
-      emit("WEB", "gemini", "Gemini", "0", "https://gemini.google.com")
-      emit("WEB", "telegram", "Telegram Web", "0", "https://web.telegram.org")
-      emit("WEB", "discord", "Discord", "0", "https://discord.com/app")
-      emit("WEB", "spotify", "Spotify", "0", "https://open.spotify.com")
-      emit("WEB", "instagram", "Instagram", "0", "https://instagram.com")
-      emit("WEB", "reddit", "Reddit", "0", "https://reddit.com")
-      emit("WEB", "maps", "Google Maps", "0", "https://maps.google.com")
-      emit("WEB", "drive", "Google Drive", "0", "https://drive.google.com")
-    }
-  ' /usr/share/applications/*.desktop "$HOME/.local/share/applications"/*.desktop 2>/dev/null > "$tmp_cache"
-
-  mv -f "$tmp_cache" "$APPS_CACHE" 2>/dev/null || rm -f "$tmp_cache"
-}
-
-match_app_or_web() {
-  local query="$1" min_sim="${2:-0.72}"
-  build_apps_cache
-  [ -s "$APPS_CACHE" ] || return 1
-
-  awk -F '\t' -v raw_q="$query" -v min_sim="$min_sim" "$AWK_PKEY_FN"'
-    function lcs_len(s1, s2,    n, m, i, j, c1, c2, d) {
-      n = length(s1); m = length(s2)
-      if (n == 0 || m == 0) return 0
-      for (i = 0; i <= n; i++) d[i, 0] = 0
-      for (j = 0; j <= m; j++) d[0, j] = 0
-      for (i = 1; i <= n; i++) {
-        c1 = substr(s1, i, 1)
-        for (j = 1; j <= m; j++) {
-          c2 = substr(s2, j, 1)
-          if (c1 == c2) d[i, j] = d[i-1, j-1] + 1
-          else d[i, j] = (d[i-1, j] > d[i, j-1] ? d[i-1, j] : d[i, j-1])
+        $in_src = 0;
+        for my $line (split /\n/, $wp) {
+            $in_src = 1, next if $line =~ /Sources:/;
+            $in_src = 0, last if $in_src && $line =~ /Filters:/;
+            if ($in_src && $line =~ /(\d+)\.\s+Built-in Audio/) {
+                CORE::system('wpctl', 'set-default', $1);
+                last;
+            }
         }
-      }
-      return d[n, m]
     }
-    function sim_ratio(s1, s2,    n, m, lcs) {
-      n = length(s1); m = length(s2)
-      if (n == 0 || m == 0) return 0
-      lcs = lcs_len(s1, s2)
-      return (2.0 * lcs) / (n + m)
-    }
-    BEGIN {
-      ql = tolower(raw_q)
-      gsub(/[^a-z0-9 ]/, " ", ql)
-      gsub(/^[[:space:]]+|[[:space:]]+$/, "", ql)
-      gsub(/  +/, " ", ql)
-      qp = pkey(ql)
-      best_score = 0.0
-      best_row = ""
-    }
-    {
-      kind = $1; ln = $2; pk = $3; disp = $4; tflag = $5; cmd = $6
-      score = 0.0
-      if (ln == ql) {
-        score = 2.0
-      } else if (pk == qp && qp != "") {
-        score = 1.5
-      } else if (length(ql) >= 3 && index(ln, ql) > 0) {
-        score = 1.1 - (length(ln) - length(ql)) * 0.005
-      } else if (length(qp) >= 3) {
-        r = sim_ratio(qp, pk)
-        if (length(qp) >= 4 && index(pk, qp) > 0 && 0.85 > r) r = 0.85
-        if (r >= min_sim) score = r
-      }
-      if (score > best_score) {
-        best_score = score
-        best_row = kind "\t" disp "\t" tflag "\t" cmd
-      }
-    }
-    END {
-      if (best_row != "") {
-        print best_row
-      } else {
-        exit 1
-      }
-    }
-  ' "$APPS_CACHE"
+    CORE::system('wpctl', 'set-mute', '@DEFAULT_AUDIO_SOURCE@', '0');
+    CORE::system('wpctl', 'set-volume', '@DEFAULT_AUDIO_SOURCE@', '1.0');
 }
 
-resolve_terminal_subcmd() {
-  local sub="$1"
-  case "$sub" in
-    "update"|"update sistem"|"upgrade"|"upgrade sistem"|"perbarui sistem"|"pacman syu")
-      printf '%s' "sudo pacman -Syu" ;;
-    "status dinit"|"servis dinit"|"dinit"|"service")
-      printf '%s' "dinitctl list" ;;
-    "disk"|"penyimpanan"|"storage"|"df")
-      printf '%s' "df -h" ;;
-    "memori"|"ram"|"memory")
-      printf '%s' "free -h" ;;
-    "jaringan"|"network"|"ip")
-      printf '%s' "ip -br a" ;;
-    *)
-      if [[ "$sub" =~ (rm[[:space:]]+-|mkfs|dd[[:space:]]+if=|shutdown|reboot|:\(\)\{) ]]; then
-        return 1
-      fi
-      printf '%s' "$sub" ;;
-  esac
+sub notify_hud {
+    my ($timeout_ms, $title, $body) = @_;
+    if (dry_run()) {
+        printf "DRY_RUN_NOTIFY [%s]: %s\n", $title, $body;
+        return;
+    }
+    spawn_detached('notify-send', '-r', '995', '-a', 'voice-hud', '-t', "$timeout_ms", $title, $body);
 }
 
-NARRATIVE_WORDS_RE='(lalu|ada|jadi|terus|tapi|kalau|jika|soal|tentang|pakai|punya|mau|ingin|lagi|sedang|sudah|belum|akan|pernah|di|ke|dari|yang|ini|itu|saya|aku|kamu|dia|kita|kami|mereka|nanti|tadi|besok)'
-OPEN_VERBS_RE='^(buka|bukak|bukain|puka|open|launch|blondes|lunch|laun|start|jalankan|putar|play|cari|search)([[:space:]]+|$)'
-CLOSE_VERBS_RE='^(keluar|kluar|keluarin|keluarlah|tutup|toto|tutub|tutupin|menutup|close|exit|quit|kill|matikan|hentikan)([[:space:]]+|$)'
-PROTECTED_PROCS_RE='^(labwc|dinit|pipewire|wireplumber|whisper-server|xwayland|systemd|elogind|dbus|dbus-daemon|seatd|greetd|bash|zsh|sh|login)$'
-
-strip_filler_edges() {
-  local s="$1"
-  while [[ "$s" =~ ^(tolong|coba|ayo|yuk|eh|silakan)[[:space:]]+(.+)$ ]]; do
-    s="${BASH_REMATCH[2]}"
-  done
-  while [[ "$s" =~ ^(.+)[[:space:]]+(ya|dong|sih|aja|saja|nih|deh|nya|lo|loh|lah|kah|sekarang)$ ]]; do
-    s="${BASH_REMATCH[1]}"
-  done
-  printf '%s' "$s"
-}
-
-fuzzy_match_action_verb() {
-  local verb="$1"
-  awk -v v="$verb" "$AWK_PKEY_FN"'
-    function lcs_len(s1, s2,    n, m, i, j, c1, c2, d) {
-      n = length(s1); m = length(s2)
-      if (n == 0 || m == 0) return 0
-      for (i = 0; i <= n; i++) d[i, 0] = 0
-      for (j = 0; j <= m; j++) d[0, j] = 0
-      for (i = 1; i <= n; i++) {
-        c1 = substr(s1, i, 1)
-        for (j = 1; j <= m; j++) {
-          c2 = substr(s2, j, 1)
-          if (c1 == c2) d[i, j] = d[i-1, j-1] + 1
-          else d[i, j] = (d[i-1, j] > d[i, j-1] ? d[i-1, j] : d[i, j-1])
+sub urlencode {
+    my ($s) = @_;
+    my $out = '';
+    for my $b (split //, $s) {
+        if ($b =~ /^[a-zA-Z0-9._~-]$/) {
+            $out .= $b;
+        } elsif ($b eq ' ') {
+            $out .= '+';
+        } else {
+            $out .= sprintf('%%%02X', ord($b));
         }
-      }
-      return d[n, m]
     }
-    BEGIN {
-      vp = pkey(v)
-      split("tutup,keluar,buka", verbs, ",")
-      best = ""; best_r = 0.0
-      for (i in verbs) {
-        tp = pkey(verbs[i])
-        r = (2.0 * lcs_len(vp, tp)) / (length(vp) + length(tp))
-        if (r > best_r) { best_r = r; best = verbs[i] }
-      }
-      if (best_r >= 0.74) print best
-      else exit 1
+    return $out;
+}
+
+sub launch_terminal {
+    my (@args) = @_;
+    if (dry_run()) {
+        printf "DRY_RUN_TERMINAL_OPEN: %s\n", join(' ', @args);
+        return 1;
     }
-  '
+    for my $term (qw(footclient foot alacritty kitty wezterm ghostty xfce4-terminal konsole xterm)) {
+        if (has_bin($term)) {
+            spawn_detached($term, @args);
+            return 1;
+        }
+    }
+    return 0;
 }
 
-canonicalize_action_phrase() {
-  local s="${1,,}"
-  local -a _w
-  s="${s//[.,!?\"\'():;]/ }"
-  read -ra _w <<< "$s"
-  s="${_w[*]}"
-  [ -z "$s" ] && return 1
-
-  s=$(strip_filler_edges "$s")
-
-  # Normalisasi kata kerja kanonik (tutup / keluar / buka)
-  if [[ "$s" =~ ^(toto|tutub|tutupin|menutup|close|exit|quit|kill|matikan|hentikan)([[:space:]].*|$) ]]; then
-    s="tutup${BASH_REMATCH[2]}"
-  elif [[ "$s" =~ ^(kluar|keluarin|keluarlah)([[:space:]].*|$) ]]; then
-    s="keluar${BASH_REMATCH[2]}"
-  elif [[ "$s" =~ ^(bukak|bukain|puka|open|launch|blondes|lunch|laun|start|jalankan)([[:space:]].*|$) ]]; then
-    s="buka${BASH_REMATCH[2]}"
-  elif ! has_narrative_words "$s" && [[ "$s" =~ ^([a-z0-9]+)[[:space:]]+(.+)$ ]]; then
-    local fw="${BASH_REMATCH[1]}" rest="${BASH_REMATCH[2]}"
-    if [[ ! "$fw" =~ ^(buka|tutup|keluar|putar|play|cari|search|update|perbarui|upgrade|cek|periksa|restart)$ ]] \
-       && [ "${#fw}" -ge 3 ]; then
-      local -a rw
-      read -ra rw <<< "$rest"
-      if [ "${#rw[@]}" -ge 1 ] && [ "${#rw[@]}" -le 3 ]; then
-        local rest_clean="$rest"
-        while [[ "$rest_clean" =~ ^(halaman|alaman|laman|situs|web|website|aplikasi|app)[[:space:]]+(.+)$ ]]; do
-          rest_clean="${BASH_REMATCH[2]}"
-        done
-        if [[ "$rest_clean" =~ ^(browser|terminal|konsol|shell|foot|fuzzel|launcher|tab|jendela|window|folder|downloads|documents)$ ]] \
-           || match_app_or_web "$rest_clean" 0.74 >/dev/null 2>&1; then
-          local mapped_v
-          if mapped_v=$(fuzzy_match_action_verb "$fw"); then
-            s="$mapped_v $rest"
-          fi
-        fi
-      fi
-    fi
-  fi
-
-  printf '%s' "$s"
+sub launch_terminal_cmd {
+    my ($shell_cmd, $pause) = @_;
+    $pause //= 1;
+    my $final_cmd = $pause
+        ? "$shell_cmd; echo \"\"; read -rp \"Selesai. Tekan Enter untuk menutup...\""
+        : $shell_cmd;
+    if (dry_run()) {
+        printf "DRY_RUN_TERMINAL_CMD: %s\n", $final_cmd;
+        return 1;
+    }
+    for my $term (qw(foot alacritty kitty wezterm ghostty xfce4-terminal konsole xterm)) {
+        if (has_bin($term)) {
+            if ($term eq 'wezterm') {
+                spawn_detached($term, 'start', '--', 'bash', '-c', $final_cmd);
+            } else {
+                spawn_detached($term, '-e', 'bash', '-c', $final_cmd);
+            }
+            return 1;
+        }
+    }
+    return 0;
 }
 
-has_narrative_words() {
-  local padded=" $1 "
-  [[ "$padded" =~ [[:space:]]${NARRATIVE_WORDS_RE}[[:space:]] ]]
+sub launch_browser {
+    my (@args) = @_;
+    if (dry_run()) {
+        printf "DRY_RUN_BROWSER: %s\n", ($args[0] // 'default');
+        return;
+    }
+    for my $br (qw(zen-browser zen firefox librewolf chromium google-chrome-stable brave)) {
+        if (has_bin($br)) {
+            spawn_detached($br, @args);
+            return;
+        }
+    }
+    spawn_detached('xdg-open', ($args[0] // 'https://www.google.com'));
 }
 
-exec_shortcut_cmd() {
-  local label="$1" cmd="$2"
-  if [ "${VOICE_DRY_RUN:-0}" -eq 1 ]; then
-    printf 'DRY_RUN_SHORTCUT [%s]: %s\n' "$label" "$cmd"
-    return 0
-  fi
-  bash -c "$cmd" >/dev/null 2>&1 &
+sub open_dir {
+    my ($target) = @_;
+    if (dry_run()) {
+        printf "DRY_RUN_DIR: %s\n", $target;
+        return;
+    }
+    eval { make_path($target) unless -d $target };
+    for my $fm (qw(thunar pcmanfm pcmanfm-qt nemo dolphin nautilus)) {
+        if (has_bin($fm)) {
+            spawn_detached($fm, $target);
+            return;
+        }
+    }
+    spawn_detached('xdg-open', $target);
 }
 
-shortcut_action() {
-  local cmd="$1"
-  case "$cmd" in
-    "volume naik"|"besarkan volume"|"suara naik")
-      exec_shortcut_cmd "Volume Naik" "wpctl set-volume -l 1.2 @DEFAULT_AUDIO_SINK@ 10%+"
-      notify_hud 1500 "Shortcut" "Volume +10%"
-      return 0 ;;
-    "volume turun"|"kecilkan volume"|"suara turun")
-      exec_shortcut_cmd "Volume Turun" "wpctl set-volume @DEFAULT_AUDIO_SINK@ 10%-"
-      notify_hud 1500 "Shortcut" "Volume -10%"
-      return 0 ;;
-    "mute"|"bisukan"|"unmute")
-      exec_shortcut_cmd "Mute Toggle" "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"
-      notify_hud 1500 "Shortcut" "Audio Mute Toggle"
-      return 0 ;;
-    "terangkan layar"|"brightness naik")
-      if command -v brightnessctl >/dev/null 2>&1; then
-        exec_shortcut_cmd "Brightness Naik" "brightnessctl set +10%"
-        notify_hud 1500 "Shortcut" "Brightness +10%"
-      fi
-      return 0 ;;
-    "redupkan layar"|"brightness turun")
-      if command -v brightnessctl >/dev/null 2>&1; then
-        exec_shortcut_cmd "Brightness Turun" "brightnessctl set 10%-"
-        notify_hud 1500 "Shortcut" "Brightness -10%"
-      fi
-      return 0 ;;
-    "screenshot"|"tangkap layar")
-      exec_shortcut_cmd "Screenshot" "grim - | wl-copy"
-      notify_hud 2000 "Screenshot" "Screenshot tersalin ke clipboard"
-      return 0 ;;
-    "tutup tab"|"close tab")
-      exec_shortcut_cmd "Tutup Tab" "wtype -M ctrl -k w -m ctrl"
-      notify_hud 1500 "Shortcut" "Tutup Tab (Ctrl+W)"
-      return 0 ;;
-    "tab baru"|"new tab")
-      exec_shortcut_cmd "Tab Baru" "wtype -M ctrl -k t -m ctrl"
-      notify_hud 1500 "Shortcut" "Tab Baru (Ctrl+T)"
-      return 0 ;;
-    "pindah jendela"|"alt tab")
-      exec_shortcut_cmd "Pindah Jendela" "wtype -M alt -k Tab -m alt"
-      return 0 ;;
-    "layar penuh"|"fullscreen")
-      exec_shortcut_cmd "Fullscreen" "wtype -k F11"
-      return 0 ;;
-    "salin"|"copy")
-      exec_shortcut_cmd "Salin" "wtype -M ctrl -k c -m ctrl"
-      return 0 ;;
-    "tempel"|"paste")
-      exec_shortcut_cmd "Tempel" "wtype -M ctrl -k v -m ctrl"
-      return 0 ;;
-    "undo"|"urungkan")
-      exec_shortcut_cmd "Undo" "wtype -M ctrl -k z -m ctrl"
-      return 0 ;;
-    "enter"|"kirim")
-      exec_shortcut_cmd "Enter" "wtype -k Return"
-      return 0 ;;
-  esac
-  return 1
+sub pkey {
+    my ($s) = @_;
+    $s = lc($s);
+    $s =~ s/[^a-z0-9 ]/ /g;
+    $s =~ s/e\b//g;
+    $s =~ s/[^a-z0-9]//g;
+    $s =~ s/ph/f/g;
+    $s =~ s/v/f/g;
+    $s =~ s/wh/w/g;
+    $s =~ s/oo|ou/u/g;
+    $s =~ s/ee|ea/i/g;
+    $s =~ s/ai|ay|ey/i/g;
+    $s =~ s/y/i/g;
+    $s =~ s/ck|q/k/g;
+    $s =~ s/ce/se/g;
+    $s =~ s/ci/si/g;
+    $s =~ s/c/k/g;
+    $s =~ s/z/s/g;
+    $s =~ s/b/p/g;
+    $s =~ s/d/t/g;
+    $s =~ s/g/k/g;
+    my ($out, $prev) = ('', '');
+    for my $ch (split //, $s) {
+        if ($ch ne $prev) {
+            $out .= $ch;
+            $prev = $ch;
+        }
+    }
+    return $out;
 }
 
-close_action() {
-  local cmd="$1"
-  [[ "$cmd" =~ ^(keluar|tutup)[[:space:]]+(.+)$ ]] || return 1
-  local target="${BASH_REMATCH[2]}"
-  while [[ "$target" =~ ^(.+)[[:space:]]+(ya|dong|sih|aja|saja|nih|deh|nya|lo|loh|lah|kah|sekarang)$ ]]; do
-    target="${BASH_REMATCH[1]}"
-  done
-
-  if [[ "$target" =~ ^(jendela|window|aplikasi|app)$ ]]; then
-    exec_shortcut_cmd "Tutup Jendela" "wtype -M alt -k F4 -m alt"
-    notify_hud 2000 "Tutup Jendela" "Menutup Jendela Aktif (Alt+F4)..."
-    return 0
-  fi
-
-  while [[ "$target" =~ ^(halaman|alaman|laman|situs|web|website|aplikasi|app)[[:space:]]+(.+)$ ]]; do
-    target="${BASH_REMATCH[2]}"
-  done
-
-  case "$target" in
-    "terminal"|"termina"|"terni"|"konsol"|"shell"|"foot")
-      if [ "${VOICE_DRY_RUN:-0}" -eq 1 ]; then
-        printf 'DRY_RUN_CLOSE_TERMINAL: pkill -n -x "foot|alacritty|kitty|wezterm-gui|xfce4-terminal" || wtype -M alt -k F4 -m alt\n'
-      else
-        if pgrep -x "foot|alacritty|kitty|wezterm-gui|xfce4-terminal" >/dev/null 2>&1; then
-          pkill -n -x "foot|alacritty|kitty|wezterm-gui|xfce4-terminal" >/dev/null 2>&1
-        else
-          wtype -M alt -k F4 -m alt >/dev/null 2>&1 &
-        fi
-      fi
-      notify_hud 2000 "Tutup Aplikasi" "Menutup Terminal..."
-      return 0 ;;
-    "browser"|"broser"|"proseron"|"peramban"|"zen"|"firefox"|"chrome")
-      exec_shortcut_cmd "Tutup Browser" "wtype -M alt -k F4 -m alt"
-      notify_hud 2000 "Tutup Aplikasi" "Menutup Browser (Alt+F4)..."
-      return 0 ;;
-  esac
-
-  local proc_q="$target" match_row m_kind m_disp m_tf m_cmd
-  if match_row=$(match_app_or_web "$target" 0.72); then
-    IFS=$'\t' read -r m_kind m_disp m_tf m_cmd <<< "$match_row"
-    if [ "$m_kind" = "APP" ]; then
-      proc_q="${m_cmd%% *}"
-      proc_q="${proc_q##*/}"
-    elif [ "$m_kind" = "WEB" ]; then
-      exec_shortcut_cmd "Tutup Tab Web" "wtype -M ctrl -k w -m ctrl"
-      notify_hud 2000 "Tutup Web" "Menutup Tab $m_disp (Ctrl+W)..."
-      return 0
-    fi
-  fi
-
-  local proc_lower="${proc_q,,}"
-  if [[ "$proc_lower" =~ $PROTECTED_PROCS_RE ]] \
-     || [[ "$proc_lower" =~ (labwc|dinit|pipewire|wireplumber|whisper|xwayland|systemd|elogind|dbus) ]]; then
-    notify_hud 2500 "Dilindungi" "Proses sistem $proc_q tidak boleh dimatikan."
-    return 0
-  fi
-
-  if [ "${VOICE_DRY_RUN:-0}" -eq 1 ]; then
-    printf 'DRY_RUN_CLOSE_APP: pgrep/pkill -TERM/-KILL -fi "%s" || wtype -M alt -k F4 -m alt\n' "$proc_q"
-    notify_hud 2000 "Tutup Aplikasi" "Menghentikan $proc_q..."
-    return 0
-  fi
-
-  if pgrep -fi "$proc_q" >/dev/null 2>&1; then
-    pkill -TERM -fi "$proc_q" >/dev/null 2>&1
-    sleep 0.15
-    pgrep -fi "$proc_q" >/dev/null 2>&1 && pkill -KILL -fi "$proc_q" >/dev/null 2>&1
-  else
-    wtype -M alt -k F4 -m alt >/dev/null 2>&1 &
-  fi
-  notify_hud 2000 "Tutup Aplikasi" "Menghentikan $proc_q..."
-  return 0
+sub lcs_len {
+    my ($s1, $s2) = @_;
+    my ($n, $m) = (length($s1), length($s2));
+    return 0 if $n == 0 || $m == 0;
+    my @c1 = split //, $s1;
+    my @c2 = split //, $s2;
+    my @prev = (0) x ($m + 1);
+    for my $i (1 .. $n) {
+        my @cur = (0) x ($m + 1);
+        for my $j (1 .. $m) {
+            if ($c1[$i - 1] eq $c2[$j - 1]) {
+                $cur[$j] = $prev[$j - 1] + 1;
+            } else {
+                $cur[$j] = $prev[$j] > $cur[$j - 1] ? $prev[$j] : $cur[$j - 1];
+            }
+        }
+        @prev = @cur;
+    }
+    return $prev[$m];
 }
 
-universal_local_resolver() {
-  local raw_clean="${1,,}" allow_split="${2:-1}"
-  local -a _words
-  raw_clean="${raw_clean//[.,!?\"\'():;]/ }"
-  read -ra _words <<< "$raw_clean"
-  raw_clean="${_words[*]}"
-  [ -z "$raw_clean" ] && return 1
-
-  local cmd_lower
-  cmd_lower=$(canonicalize_action_phrase "$raw_clean") || return 1
-
-  # 0. Shortcut Sistem & Wayland/labwc (0 ms) - termasuk "tutup tab", "volume naik", "screenshot"
-  if shortcut_action "$cmd_lower"; then
-    return 0
-  fi
-
-  # 0a. Pencarian Web Lokal Instan (0 ms) - ditangani sebelum filter "di" agar "cari ... di youtube" selalu lolos
-  if [[ "$cmd_lower" =~ ^(cari|search|putar|play)[[:space:]]+(.+)[[:space:]]+di[[:space:]]+(youtube|yutub)$ ]]; then
-    local q_enc
-    q_enc=$(urlencode "${BASH_REMATCH[2]}")
-    launch_browser "https://www.youtube.com/results?search_query=$q_enc"
-    notify_hud 2500 "Pencarian YouTube" "${BASH_REMATCH[2]}"
-    return 0
-  elif [[ "$cmd_lower" =~ ^(cari|search)[[:space:]]+di[[:space:]]+(youtube|yutub)[[:space:]]+(.+)$ ]] \
-       || [[ "$cmd_lower" =~ ^buka[[:space:]]+(youtube|yutub)[[:space:]]+(.+)$ ]]; then
-    local q_raw="${BASH_REMATCH[${#BASH_REMATCH[@]}-1]}" q_enc
-    q_enc=$(urlencode "$q_raw")
-    launch_browser "https://www.youtube.com/results?search_query=$q_enc"
-    notify_hud 2500 "Pencarian YouTube" "$q_raw"
-    return 0
-  elif [[ "$cmd_lower" =~ ^(cari|search)[[:space:]]+(.+)[[:space:]]+di[[:space:]]+(wikipedia|wiki)$ ]]; then
-    local q_enc
-    q_enc=$(urlencode "${BASH_REMATCH[2]}")
-    launch_browser "https://id.wikipedia.org/w/index.php?search=$q_enc"
-    notify_hud 2500 "Pencarian Wikipedia" "${BASH_REMATCH[2]}"
-    return 0
-  elif [[ "$cmd_lower" =~ ^(cari|search)[[:space:]]+di[[:space:]]+(wikipedia|wiki)[[:space:]]+(.+)$ ]]; then
-    local q_enc
-    q_enc=$(urlencode "${BASH_REMATCH[3]}")
-    launch_browser "https://id.wikipedia.org/w/index.php?search=$q_enc"
-    notify_hud 2500 "Pencarian Wikipedia" "${BASH_REMATCH[3]}"
-    return 0
-  elif [[ "$cmd_lower" =~ ^(cari|search)[[:space:]]+(.+)[[:space:]]+di[[:space:]]+google$ ]] \
-       || [[ "$cmd_lower" =~ ^(cari|search)[[:space:]]+di[[:space:]]+google[[:space:]]+(.+)$ ]] \
-       || { ! has_narrative_words "$cmd_lower" && [[ "$cmd_lower" =~ ^(cari|search)[[:space:]]+(.+)$ ]]; }; then
-    local q_raw="${BASH_REMATCH[2]}" q_enc
-    q_enc=$(urlencode "$q_raw")
-    launch_browser "https://www.google.com/search?q=$q_enc"
-    notify_hud 2500 "Pencarian Google" "$q_raw"
-    return 0
-  fi
-
-  # Syarat ketat anti-false-positive: kalimat cerita/berita ("Lalu ada terminal", dll.) langsung ditolak
-  local is_open_cmd=0 is_close_cmd=0 is_sys_cmd=0
-  [[ "$cmd_lower" =~ ^(buka|putar|play|cari|search)([[:space:]]+|$) ]] && is_open_cmd=1
-  [[ "$cmd_lower" =~ ^(keluar|tutup)([[:space:]]+|$) ]] && is_close_cmd=1
-  [[ "$cmd_lower" =~ ^(update|perbarui|upgrade|cek|periksa|restart)([[:space:]]+|$) ]] && is_sys_cmd=1
-
-  if [ "$is_open_cmd" -eq 0 ] && [ "$is_close_cmd" -eq 0 ] && [ "$is_sys_cmd" -eq 0 ]; then
-    return 1
-  fi
-
-  # Jika mengandung kata cerita, tolak kecuali kalimat majemuk yang diawali kata kerja eksplisit
-  if has_narrative_words "$cmd_lower"; then
-    if [ "$allow_split" -eq 1 ] && [[ "$cmd_lower" == *" dan "* || "$cmd_lower" == *" lalu "* ]]; then
-      :
-    else
-      return 1
-    fi
-  fi
-
-  # 0b. Prioritas Mutlak Kata Kunci Aksi TUTUP / KELUAR -> SELALU tutup, JANGAN PERNAH buka
-  if [ "$is_close_cmd" -eq 1 ]; then
-    if close_action "$cmd_lower"; then
-      return 0
-    fi
-    return 1
-  fi
-
-  # 1. Perintah sistem terminal + update / cek
-  if [[ "$cmd_lower" =~ (buka|open|launch|blondes|lunch|laun|start)[[:space:]]+(terminal|konsol|shell|foot).*(update|upgrade|perbarui) ]] \
-     || [[ "$cmd_lower" =~ ^(update|upgrade|perbarui)[[:space:]]+(sistem|system|paket|package|packages|arch|artix)([[:space:]]|$) ]]; then
-    launch_terminal_cmd "sudo pacman -Syu" 1
-    notify_hud 2500 "Aksi Instan" "Terminal: sudo pacman -Syu"
-    return 0
-  fi
-
-  local raw_subcmd="" resolved_cmd=""
-  if [[ "$cmd_lower" =~ ^(buka|open|launch|blondes|lunch|laun)[[:space:]]+(terminal|konsol|shell|foot)[[:space:]]+(dan|lalu|and|then)[[:space:]]+(cek|check|lihat|jalankan|run|tampilkan)[[:space:]]+(.+)$ ]]; then
-    raw_subcmd="${BASH_REMATCH[5]}"
-  elif [[ "$cmd_lower" =~ ^(jalankan|run|eksekusi|cek|check|lihat)[[:space:]]+(.+)[[:space:]]+di[[:space:]]+(terminal|konsol|shell|foot)$ ]]; then
-    raw_subcmd="${BASH_REMATCH[2]}"
-  fi
-  if [ -n "$raw_subcmd" ]; then
-    resolved_cmd=$(resolve_terminal_subcmd "$raw_subcmd") || return 1
-    launch_terminal_cmd "$resolved_cmd" 1
-    notify_hud 2500 "Aksi Instan" "Terminal: $resolved_cmd"
-    return 0
-  fi
-
-  # 2. Perintah sistem inti (0 ms)
-  case "$cmd_lower" in
-    "buka browser"|"buka broser"|"buka proseron"|"buka peramban")
-      launch_browser
-      notify_hud 2000 "Aksi Instan" "Membuka Browser..."
-      return 0 ;;
-    "buka terminal"|"buka termina"|"buka terni"|"buka konsol"|"buka shell")
-      launch_terminal
-      notify_hud 2000 "Aksi Instan" "Membuka Terminal..."
-      return 0 ;;
-    "buka folder"|"open folder"|"buka file"|"buka file manager"|"buka home"|"buka direktori")
-      open_dir "$HOME"
-      notify_hud 2000 "Aksi Instan" "Membuka Folder Home..."
-      return 0 ;;
-    "buka folder download"|"buka folder downloads"|"buka download"|"buka downloads"|"buka unduhan"|"open downloads")
-      open_dir "$HOME/Downloads"
-      notify_hud 2000 "Aksi Instan" "Membuka Folder Downloads..."
-      return 0 ;;
-    "buka folder dokumen"|"buka folder documents"|"buka dokumen"|"buka documents"|"open documents")
-      open_dir "$HOME/Documents"
-      notify_hud 2000 "Aksi Instan" "Membuka Folder Documents..."
-      return 0 ;;
-    "buka config"|"buka konfigurasi"|"buka konfig")
-      open_dir "$HOME/.config"
-      notify_hud 2000 "Aksi Instan" "Membuka Folder Config..."
-      return 0 ;;
-    "buka bashrc"|"buka basersi")
-      launch_terminal_cmd "${EDITOR:-micro} \"$HOME/.bashrc\"" 0
-      notify_hud 2000 "Aksi Instan" "Membuka ~/.bashrc..."
-      return 0 ;;
-    "buka config labwc"|"buka pengaturan labwc"|"buka konfigurasi labwc"|"buka labwc")
-      open_dir "$HOME/.config/labwc"
-      notify_hud 2000 "Aksi Instan" "Membuka Config labwc..."
-      return 0 ;;
-    "buka launcher"|"buka fuzzel"|"open fuzzel"|"buka menu"|"buka aplikasi")
-      if [ "${VOICE_DRY_RUN:-0}" -eq 1 ]; then
-        printf 'DRY_RUN_APP: fuzzel\n'
-      else
-        nohup fuzzel >/dev/null 2>&1 &
-      fi
-      notify_hud 2000 "Aksi Instan" "Membuka Fuzzel..."
-      return 0 ;;
-  esac
-
-  # 3. Multi-aksi dipisah "dan" / "lalu" (dicek sebelum wildcard agar tiap klausa teresolusi)
-  if [ "$allow_split" -eq 1 ] && [[ "$cmd_lower" == *" dan "* || "$cmd_lower" == *" lalu "* ]]; then
-    local clauses clause any_matched=0 all_matched=1
-    clauses=$(printf '%s' "$cmd_lower" | sed -E 's/[[:space:]]+(dan|lalu)[[:space:]]+/\n/g')
-    while IFS= read -r clause; do
-      [ -z "$clause" ] && continue
-      if VOICE_DRY_RUN=1 universal_local_resolver "$clause" 0 >/dev/null 2>&1; then
-        any_matched=1
-      else
-        all_matched=0
-        break
-      fi
-    done <<< "$clauses"
-
-    if [ "$any_matched" -eq 1 ] && [ "$all_matched" -eq 1 ]; then
-      while IFS= read -r clause; do
-        [ -z "$clause" ] && continue
-        universal_local_resolver "$clause" 0
-      done <<< "$clauses"
-      return 0
-    fi
-  fi
-
-  # 4. Resolusi universal folder, binary, .desktop (fonetik/fuzzy), & web dinamis
-  if [[ "$cmd_lower" =~ ^(buka|open|jalankan|launch|blondes|lunch|laun|start)[[:space:]]+(.+)$ ]]; then
-    local target="${BASH_REMATCH[2]}"
-    while [[ "$target" =~ ^(tolong|coba|dong|sih|halaman|alaman|laman|situs|web|website|aplikasi|app)[[:space:]]+(.+)$ ]]; do
-      target="${BASH_REMATCH[2]}"
-    done
-    while [[ "$target" =~ ^(.+)[[:space:]]+(ya|dong|sih|aja|saja|nih|deh|nya|lo|loh|lah|kah|sekarang)$ ]]; do
-      target="${BASH_REMATCH[1]}"
-    done
-    local folder_name="$target"
-    [[ "$folder_name" =~ ^folder[[:space:]]+(.+)$ ]] && folder_name="${BASH_REMATCH[1]}"
-
-    local d
-    for d in "$HOME/$folder_name" "$HOME/${folder_name^}"; do
-      if [ -d "$d" ]; then
-        open_dir "$d"
-        notify_hud 2000 "Aksi Instan" "Membuka $d"
-        return 0
-      fi
-    done
-
-    local match_row kind disp tflag exec_cmd
-    if match_row=$(match_app_or_web "$target"); then
-      IFS=$'\t' read -r kind disp tflag exec_cmd <<< "$match_row"
-      if [ "$kind" = "WEB" ]; then
-        launch_browser "$exec_cmd"
-        notify_hud 2000 "Aksi Instan" "Membuka $disp"
-        return 0
-      elif [ "$kind" = "APP" ]; then
-        if [ "$tflag" = "1" ]; then
-          launch_terminal_cmd "$exec_cmd" 0
-        else
-          if [ "${VOICE_DRY_RUN:-0}" -eq 1 ]; then
-            printf 'DRY_RUN_DESKTOP_APP [%s]: %s\n' "$disp" "$exec_cmd"
-          else
-            nohup bash -c "$exec_cmd" >/dev/null 2>&1 &
-          fi
-        fi
-        notify_hud 2000 "Aksi Instan" "Menjalankan $disp"
-        return 0
-      fi
-    fi
-
-    if [[ "$target" =~ ^[a-z0-9._-]+$ ]] && command -v "$target" >/dev/null 2>&1; then
-      if [ "${VOICE_DRY_RUN:-0}" -eq 1 ]; then
-        printf 'DRY_RUN_APP: %s\n' "$target"
-      else
-        nohup "$target" >/dev/null 2>&1 &
-      fi
-      notify_hud 2000 "Aksi Instan" "Menjalankan $target"
-      return 0
-    fi
-  fi
-
-  # 5. Penalaran Berbasis Kata Kunci Objek (0 ms) untuk frasa pendek 1-4 kata
-  #    Hanya jika diawali kata kerja aksi OPEN (termasuk varian fonetik blondes/lunch/laun)
-  if [ "$allow_split" -eq 1 ] && [ "$is_open_cmd" -eq 1 ]; then
-    local -a kw_words
-    read -ra kw_words <<< "$cmd_lower"
-    if [ "${#kw_words[@]}" -ge 1 ] && [ "${#kw_words[@]}" -le 4 ] && ! has_narrative_words "$cmd_lower"; then
-      local padded=" ${kw_words[*]} "
-      if [[ "$padded" =~ [[:space:]](terminal|konsol|shell)[[:space:]] ]]; then
-        launch_terminal
-        notify_hud 2000 "Aksi Instan" "Membuka Terminal..."
-        return 0
-      fi
-      if [[ "$padded" =~ [[:space:]](browser|zen|firefox|chrome)[[:space:]] ]]; then
-        launch_browser
-        notify_hud 2000 "Aksi Instan" "Membuka Browser..."
-        return 0
-      fi
-      if [[ "$padded" =~ [[:space:]](fuzzel|launcher)[[:space:]] ]]; then
-        if [ "${VOICE_DRY_RUN:-0}" -eq 1 ]; then
-          printf 'DRY_RUN_APP: fuzzel\n'
-        else
-          nohup fuzzel >/dev/null 2>&1 &
-        fi
-        notify_hud 2000 "Aksi Instan" "Membuka Fuzzel..."
-        return 0
-      fi
-
-      local last_w="${kw_words[${#kw_words[@]}-1]}"
-      if [ "${#last_w}" -ge 4 ]; then
-        local kw_row kw_kind kw_disp kw_tflag kw_cmd
-        if kw_row=$(match_app_or_web "$last_w" 0.74); then
-          IFS=$'\t' read -r kw_kind kw_disp kw_tflag kw_cmd <<< "$kw_row"
-          if [ "$kw_kind" = "WEB" ]; then
-            launch_browser "$kw_cmd"
-            notify_hud 2000 "Aksi Instan" "Membuka $kw_disp"
-            return 0
-          fi
-        fi
-      fi
-    fi
-  fi
-
-  return 1
+sub sim_ratio {
+    my ($s1, $s2) = @_;
+    my ($n, $m) = (length($s1), length($s2));
+    return 0.0 if $n == 0 || $m == 0;
+    return (2.0 * lcs_len($s1, $s2)) / ($n + $m);
 }
 
-fast_path_action() {
-  universal_local_resolver "$@"
+sub build_apps_cache {
+    my $self_bin   = "$home/.local/bin/voice-act";
+    my $local_apps = "$home/.local/share/applications";
+    if (-s $APPS_CACHE) {
+        my $cm = (stat($APPS_CACHE))[9] // 0;
+        my $sm = (stat($self_bin))[9]   // 0;
+        my $um = (stat('/usr/share/applications'))[9] // 0;
+        my $lm = (-d $local_apps) ? ((stat($local_apps))[9] // 0) : 0;
+        return 1 if $cm >= $sm && $cm >= $um && $cm >= $lm;
+    }
+
+    my @rows;
+    my $emit = sub {
+        my ($kind, $match_name, $disp, $tflag, $cmd) = @_;
+        my $ln = lc($match_name);
+        $ln =~ s/[^a-z0-9 ]/ /g;
+        $ln =~ s/^\s+|\s+$//g;
+        $ln =~ s/\s+/ /g;
+        my $pk = pkey($match_name);
+        if ($ln ne '' && $pk ne '') {
+            push @rows, "$kind\t$ln\t$pk\t$disp\t$tflag\t$cmd\n";
+        }
+    };
+
+    my @desktops = glob('/usr/share/applications/*.desktop');
+    push @desktops, glob("$local_apps/*.desktop") if -d $local_apps;
+
+    for my $df (@desktops) {
+        next unless -r $df;
+        CORE::open my $fh, '<', $df or next;
+        my ($in_entry, $name, $exec_c, $term, $nodisp, $hidden) = (0, '', '', '', '', '');
+        while (my $line = <$fh>) {
+            chomp $line;
+            if ($line =~ /^\[Desktop Entry\]/) {
+                $in_entry = 1;
+                next;
+            }
+            if ($line =~ /^\[/) {
+                $in_entry = 0;
+                next;
+            }
+            next unless $in_entry;
+            $name   = $1 if $name eq ''   && $line =~ /^Name=(.+)$/;
+            $exec_c = $1 if $exec_c eq '' && $line =~ /^Exec=(.+)$/;
+            $term   = lc($1) if $line =~ /^Terminal=(.+)$/;
+            $nodisp = lc($1) if $line =~ /^NoDisplay=(.+)$/;
+            $hidden = lc($1) if $line =~ /^Hidden=(.+)$/;
+        }
+        CORE::close $fh;
+
+        if ($name ne '' && $exec_c ne '' && $nodisp ne 'true' && $hidden ne 'true') {
+            $exec_c =~ s/ %[fFuUdDnNickvm]//g;
+            $exec_c =~ s/^\s+|\s+$//g;
+            if ($exec_c ne 'foot --server') {
+                my $tflag = $term eq 'true' ? '1' : '0';
+                $emit->('APP', $name, $name, $tflag, $exec_c);
+                my ($bin_name) = split /\s+/, $exec_c, 2;
+                $bin_name = basename($bin_name // '');
+                if ($bin_name ne '' && lc($bin_name) ne lc($name)) {
+                    $emit->('APP', $bin_name, $name, $tflag, $exec_c);
+                }
+            }
+        }
+    }
+
+    my @webs = (
+        [ 'wikipedia', 'Wikipedia',     'https://id.wikipedia.org' ],
+        [ 'whatsapp',  'WhatsApp Web',  'https://web.whatsapp.com' ],
+        [ 'wa',        'WhatsApp Web',  'https://web.whatsapp.com' ],
+        [ 'youtube',   'YouTube',       'https://youtube.com' ],
+        [ 'github',    'GitHub',        'https://github.com' ],
+        [ 'gmail',     'Gmail',         'https://mail.google.com' ],
+        [ 'chatgpt',   'ChatGPT',       'https://chatgpt.com' ],
+        [ 'gemini',    'Gemini',        'https://gemini.google.com' ],
+        [ 'telegram',  'Telegram Web',  'https://web.telegram.org' ],
+        [ 'discord',   'Discord',       'https://discord.com/app' ],
+        [ 'spotify',   'Spotify',       'https://open.spotify.com' ],
+        [ 'instagram', 'Instagram',     'https://instagram.com' ],
+        [ 'reddit',    'Reddit',        'https://reddit.com' ],
+        [ 'maps',      'Google Maps',   'https://maps.google.com' ],
+        [ 'drive',     'Google Drive',  'https://drive.google.com' ],
+    );
+    for my $w (@webs) {
+        $emit->('WEB', $w->[0], $w->[1], '0', $w->[2]);
+    }
+
+    my $tmp = "/dev/shm/voice-apps.$$.tmp";
+    if (CORE::open my $tfh, '>', $tmp) {
+        print {$tfh} @rows;
+        CORE::close $tfh;
+        rename $tmp, $APPS_CACHE;
+    }
+    return -s $APPS_CACHE;
 }
 
-clean_tgpt_out() {
-  local raw="$1"
-  local line
-  line=$(printf '%s' "$raw" | head -n 1 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-  if [ -z "$line" ] || [[ "$line" == *"Some error has occurred"* ]] || [[ "$line" == *"FreeUsageLimitError"* ]] || [[ "$line" == \{* ]]; then
-    return 1
-  fi
-  printf '%s' "$line"
+sub match_app_or_web {
+    my ($query, $min_sim) = @_;
+    $min_sim //= 0.72;
+    build_apps_cache();
+    return () unless -s $APPS_CACHE;
+
+    my $ql = lc($query);
+    $ql =~ s/[^a-z0-9 ]/ /g;
+    $ql =~ s/^\s+|\s+$//g;
+    $ql =~ s/\s+/ /g;
+    my $qp = pkey($ql);
+
+    my $best_score = 0.0;
+    my @best_row;
+
+    CORE::open my $fh, '<', $APPS_CACHE or return ();
+    while (<$fh>) {
+        chomp;
+        my ($kind, $ln, $pk, $disp, $tflag, $cmd) = split /\t/, $_, 6;
+        next unless defined $cmd;
+        my $score = 0.0;
+        if ($ln eq $ql) {
+            $score = 2.0;
+        } elsif ($pk eq $qp && $qp ne '') {
+            $score = 1.5;
+        } elsif (length($ql) >= 3 && index($ln, $ql) >= 0) {
+            $score = 1.1 - (length($ln) - length($ql)) * 0.005;
+        } elsif (length($qp) >= 3) {
+            my $r = sim_ratio($qp, $pk);
+            $r = 0.85 if length($qp) >= 4 && index($pk, $qp) >= 0 && $r < 0.85;
+            $score = $r if $r >= $min_sim;
+        }
+        if ($score > $best_score) {
+            $best_score = $score;
+            @best_row   = ($kind, $disp, $tflag, $cmd);
+        }
+    }
+    CORE::close $fh;
+    return @best_row;
 }
 
-is_free_command() {
-  local canon
-  canon=$(canonicalize_action_phrase "$1") || return 1
-  local -a words
-  read -ra words <<< "$canon"
-  [ "${#words[@]}" -eq 0 ] && return 1
-
-  # Tolak kalimat cerita/berita ("Lalu ada terminal", dll.)
-  if has_narrative_words "$canon"; then
-    return 1
-  fi
-
-  if [[ "$canon" =~ ^(buka|keluar|tutup|putar|play|cari|search|update|perbarui|upgrade|cek|periksa|restart)([[:space:]]+|$) ]]; then
-    return 0
-  fi
-
-  # Picu AI Validator juga untuk frasa 2-6 kata mengandung kata kunci teknis tanpa kata cerita
-  if [ "${#words[@]}" -ge 2 ] && [ "${#words[@]}" -le 6 ] \
-     && [[ " $canon " =~ [[:space:]](terminal|browser|folder|file|config|bashrc|update|sistem|youtube|whatsapp|wikipedia|google|cari|putar|musik|video|wifi|bluetooth|volume|audio|layar|aplikasi|app)[[:space:]] ]]; then
-    return 0
-  fi
-
-  return 1
+sub resolve_terminal_subcmd {
+    my ($sub) = @_;
+    my %map = (
+        'update'          => 'sudo pacman -Syu',
+        'update sistem'   => 'sudo pacman -Syu',
+        'upgrade'         => 'sudo pacman -Syu',
+        'upgrade sistem'  => 'sudo pacman -Syu',
+        'perbarui sistem' => 'sudo pacman -Syu',
+        'pacman syu'      => 'sudo pacman -Syu',
+        'status dinit'    => 'dinitctl list',
+        'servis dinit'    => 'dinitctl list',
+        'dinit'           => 'dinitctl list',
+        'service'         => 'dinitctl list',
+        'disk'            => 'df -h',
+        'penyimpanan'     => 'df -h',
+        'storage'         => 'df -h',
+        'df'              => 'df -h',
+        'memori'          => 'free -h',
+        'ram'             => 'free -h',
+        'memory'          => 'free -h',
+        'jaringan'        => 'ip -br a',
+        'network'         => 'ip -br a',
+        'ip'              => 'ip -br a',
+    );
+    return $map{$sub} if exists $map{$sub};
+    return undef if $sub =~ /(?:rm\s+-|mkfs|dd\s+if=|shutdown|reboot|:\(\)\{)/;
+    return $sub;
 }
 
-verify_ai_command() {
-  local raw_ai="$1"
-  local non_empty_lines
-  non_empty_lines=$(printf '%s\n' "$raw_ai" | grep -c '[^[:space:]]' || true)
-  [ "$non_empty_lines" -ne 1 ] && return 1
+my $NARRATIVE_WORDS_RE = qr/\b(?:lalu|ada|jadi|terus|tapi|kalau|jika|soal|tentang|pakai|punya|mau|ingin|lagi|sedang|sudah|belum|akan|pernah|di|ke|dari|yang|ini|itu|saya|aku|kamu|dia|kita|kami|mereka|nanti|tadi|besok)\b/;
+my $PROTECTED_PROCS_RE = qr/^(?:labwc|dinit|pipewire|wireplumber|whisper-server|xwayland|systemd|elogind|dbus|dbus-daemon|seatd|greetd|bash|zsh|sh|login)$/;
 
-  local line
-  line=$(printf '%s\n' "$raw_ai" | grep -m1 '[^[:space:]]')
-  line="${line#"${line%%[![:space:]]*}"}"
-  line="${line%"${line##*[![:space:]]}"}"
-
-  [[ "$line" == VALID\|* ]] || return 1
-  local cmd="${line#VALID|}"
-  cmd="${cmd#"${cmd%%[![:space:]]*}"}"
-  cmd="${cmd%"${cmd##*[![:space:]]}"}"
-
-  local len="${#cmd}"
-  [ "$len" -ge 5 ] && [ "$len" -le 140 ] || return 1
-
-  case "$cmd" in
-    *\;*|*\&\&*|*\|\|*|*\|*|*\`*|*\$\(*|*\>*|*\<*)
-      return 1 ;;
-  esac
-
-  local cmd_lower="${cmd,,}"
-  if [[ "$cmd_lower" =~ (^|[[:space:]])(rm|dd|mkfs|chmod|chown|shutdown|reboot|killall|labwc|dinit)([[:space:]]|$) ]] \
-     || [[ "$cmd_lower" == *"pkill -9"* ]]; then
-    return 1
-  fi
-
-  case "$cmd" in
-    "nohup "*|"wtype "*|"wpctl "*|"brightnessctl "*|"xdg-open "*|"grim "*)
-      printf '%s' "$cmd"
-      return 0 ;;
-  esac
-  return 1
+sub has_narrative_words {
+    my ($s) = @_;
+    return $s =~ $NARRATIVE_WORDS_RE;
 }
 
-is_strict_action_prefix() {
-  local canon
-  canon=$(canonicalize_action_phrase "$1") || return 1
-  [[ "$canon" =~ ^(buka|tutup|keluar)([[:space:]]+|$) ]]
+sub strip_filler_edges {
+    my ($s) = @_;
+    while ($s =~ s/^(?:tolong|coba|ayo|yuk|eh|silakan)\s+//) {}
+    while ($s =~ s/\s+(?:ya|dong|sih|aja|saja|nih|deh|nya|lo|loh|lah|kah|sekarang)$//) {}
+    return $s;
 }
 
-is_question_or_calc() {
-  local lower="${1,,}"
-  lower="${lower//[.,!?\"\'():;]/ }"
-  local -a words
-  read -ra words <<< "$lower"
-  [ "${#words[@]}" -lt 2 ] && return 1
-  local joined="${words[*]}"
-  [[ "$joined" =~ ^(tanya|jelaskan|hitung|berapa|apa|siapa|kapan|dimana|di[[:space:]]+mana|mengapa|kenapa|bagaimana)[[:space:]]+.+ ]]
+sub fuzzy_match_action_verb {
+    my ($verb) = @_;
+    my $vp = pkey($verb);
+    my ($best, $best_r) = ('', 0.0);
+    for my $v (qw(tutup keluar buka)) {
+        my $r = sim_ratio($vp, pkey($v));
+        if ($r > $best_r) {
+            $best_r = $r;
+            $best   = $v;
+        }
+    }
+    return $best_r >= 0.74 ? $best : undef;
 }
 
-local_calc() {
-  local lower="${1,,}"
-  lower="${lower//[.,!?\"\'():;]/ }"
-  local expr="$lower"
-  expr="${expr#hitung }"
-  expr="${expr#berapa }"
-  expr=$(printf '%s' "$expr" | sed -E '
-    s/\b(tambah|ditambah|plus)\b/+/g;
-    s/\b(kurang|dikurangi|minus)\b/-/g;
-    s/\b(kali|dikali|x)\b/*/g;
-    s/\b(bagi|dibagi)\b/\//g;
-    s/\b(persen)\b/\/100/g;
-  ')
-  local compact="${expr// /}"
-  if [[ "$compact" =~ ^[0-9]+(\.[0-9]+)?([+*/-][0-9]+(\.[0-9]+)?)+$ ]]; then
-    awk -v e="$compact" 'BEGIN {
-      if (e ~ /\/0([^0-9.]|$)/) exit 1
-    }' && awk "BEGIN { printf \"%.6g\", ($compact) }"
-    return $?
-  fi
-  return 1
+sub canonicalize_action_phrase {
+    my ($raw) = @_;
+    my $s = lc($raw);
+    $s =~ s/[.,!?"'():;]/ /g;
+    $s =~ s/^\s+|\s+$//g;
+    $s =~ s/\s+/ /g;
+    return undef if $s eq '';
+
+    $s = strip_filler_edges($s);
+
+    if ($s =~ /^(?:toto|tutub|tutupin|menutup|close|exit|quit|kill|matikan|hentikan)(\s.*|$)/) {
+        $s = 'tutup' . $1;
+    } elsif ($s =~ /^(?:kluar|keluarin|keluarlah)(\s.*|$)/) {
+        $s = 'keluar' . $1;
+    } elsif ($s =~ /^(?:bukak|bukain|puka|open|launch|blondes|lunch|laun|start|jalankan)(\s.*|$)/) {
+        $s = 'buka' . $1;
+    } elsif (!has_narrative_words($s) && $s =~ /^([a-z0-9]+)\s+(.+)$/) {
+        my ($fw, $rest) = ($1, $2);
+        if ($fw !~ /^(?:buka|tutup|keluar|putar|play|cari|search|update|perbarui|upgrade|cek|periksa|restart)$/ && length($fw) >= 3) {
+            my @rw = split /\s+/, $rest;
+            if (@rw >= 1 && @rw <= 3) {
+                my $rc = $rest;
+                while ($rc =~ s/^(?:halaman|alaman|laman|situs|web|website|aplikasi|app)\s+//) {}
+                if ($rc =~ /^(?:browser|terminal|konsol|shell|foot|fuzzel|launcher|tab|jendela|window|folder|downloads|documents)$/ || match_app_or_web($rc, 0.74)) {
+                    my $mv = fuzzy_match_action_verb($fw);
+                    $s = "$mv $rest" if defined $mv;
+                }
+            }
+        }
+    }
+    return $s;
 }
 
-run_smart_assistant() {
-  local raw_text="$1"
-  local calc_ans
-  if calc_ans=$(local_calc "$raw_text"); then
-    if [ "${VOICE_DRY_RUN:-0}" -eq 1 ]; then
-      printf 'DRY_RUN_LOCAL_CALC: %s = %s\n' "$raw_text" "$calc_ans"
-    else
-      printf '%s' "$calc_ans" | wl-copy
-    fi
-    notify_hud 8000 "Hasil Hitung" "$calc_ans"
-    return 0
-  fi
-
-  if ! command -v tgpt >/dev/null 2>&1; then
-    notify_hud 3000 "Asisten AI" "Belum dapat memastikan jawaban untuk pertanyaan tersebut."
-    return 0
-  fi
-
-  local qa_prompt qa_raw qa_clean
-  qa_prompt="Kamu asisten faktual berbahasa Indonesia. Jawab pertanyaan user dengan ringkas dan padat (maksimal 2 kalimat). DILARANG keras mengarang fakta, angka, tanggal, nama, spesifikasi, atau klaim yang tidak pasti. Jika tidak yakin atau menyangkut informasi terkini/tidak diketahui pasti, wajib jawab persis: BELUM_PASTI"
-  qa_raw=$(timeout 2.2 tgpt -q --provider "${AI_PROVIDER:-pollinations}" --preprompt "$qa_prompt" "$raw_text" 2>/dev/null)
-  qa_clean=$(printf '%s' "$qa_raw" | tr '\n' ' ' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//; s/  +/ /g')
-
-  if [ -z "$qa_clean" ] \
-     || [[ "$qa_clean" == *"Some error has occurred"* ]] \
-     || [[ "$qa_clean" == *"FreeUsageLimitError"* ]] \
-     || [[ "$qa_clean" == \{* ]] \
-     || [[ "${qa_clean^^}" == *"BELUM_PASTI"* ]]; then
-    notify_hud 3500 "Asisten AI" "Belum dapat memastikan jawaban untuk pertanyaan tersebut."
-    return 0
-  fi
-
-  if [ "${VOICE_DRY_RUN:-0}" -eq 1 ]; then
-    printf 'DRY_RUN_ASSISTANT_ANSWER: %s\n' "$qa_clean"
-  else
-    printf '%s' "$qa_clean" | wl-copy
-  fi
-  notify_hud 10000 "Asisten AI" "$qa_clean"
-  return 0
+sub exec_shortcut_cmd {
+    my ($label, $cmd) = @_;
+    if (dry_run()) {
+        printf "DRY_RUN_SHORTCUT [%s]: %s\n", $label, $cmd;
+        return;
+    }
+    spawn_detached('sh', '-c', $cmd);
 }
 
-run_action_ai() {
-  local raw_text="$1"
-  local action_prompt ai_raw safe_cmd
-
-  if ! command -v tgpt >/dev/null 2>&1; then
-    if is_strict_action_prefix "$raw_text"; then
-      notify_hud 2500 "Voice AI" "Perintah tidak yakin (dibatalkan)"
-    else
-      if [ "${VOICE_DRY_RUN:-0}" -eq 1 ]; then
-        printf 'DRY_RUN_AI_FALLBACK_DICTATE: %s\n' "$raw_text"
-      else
-        printf '%s' "$raw_text" | wl-copy
-        wtype -d 0 "$raw_text"
-      fi
-      notify_hud 2500 "Selesai (Dikte)" "$raw_text"
-    fi
-    return 0
-  fi
-
-  action_prompt="Kamu adalah Action-Typo & Command Validator Closed-World untuk Artix Linux (Wayland/labwc). Transkripsi user: '$raw_text'. Tugasmu HANYA membenarkan typo nama aksi/aplikasi dan memetakannya ke perintah komputer jika yakin >= 85%. Pilih HANYA satu format persis (tanpa penjelasan/markdown/kutip): 1) VALID|<perintah_aman> (misal VALID|nohup zen-browser https://id.wikipedia.org & atau VALID|wtype -M alt -k F4 -m alt). 2) INVALID jika itu obrolan keseharian atau meragukan. DILARANG mengarang domain/aplikasi fiktif."
-
-  ai_raw=$(timeout 1.8 tgpt -q --provider "${AI_PROVIDER:-pollinations}" --preprompt "$action_prompt" "$raw_text" 2>/dev/null)
-
-  if clean_tgpt_out "$ai_raw" >/dev/null 2>&1 && safe_cmd=$(verify_ai_command "$ai_raw"); then
-    if [ "${VOICE_DRY_RUN:-0}" -eq 1 ]; then
-      printf 'DRY_RUN_AI_VALID_CMD: %s\n' "$safe_cmd"
-    else
-      bash -c "$safe_cmd" >/dev/null 2>&1 &
-    fi
-    notify_hud 2500 "Perintah AI" "$safe_cmd"
-    return 0
-  fi
-
-  if is_strict_action_prefix "$raw_text"; then
-    notify_hud 2500 "Voice AI" "Perintah tidak yakin (dibatalkan)"
-    return 0
-  fi
-
-  if [ "${VOICE_DRY_RUN:-0}" -eq 1 ]; then
-    printf 'DRY_RUN_AI_INVALID_DICTATE: %s\n' "$raw_text"
-  else
-    printf '%s' "$raw_text" | wl-copy
-    wtype -d 0 "$raw_text"
-  fi
-  notify_hud 2500 "Selesai (Dikte)" "$raw_text"
-  return 0
+sub shortcut_action {
+    my ($cmd) = @_;
+    my %map = (
+        'volume naik'     => [ 'Volume Naik',     'wpctl set-volume -l 1.2 @DEFAULT_AUDIO_SINK@ 10%+', 'Shortcut', 'Volume +10%', 1500 ],
+        'besarkan volume' => [ 'Volume Naik',     'wpctl set-volume -l 1.2 @DEFAULT_AUDIO_SINK@ 10%+', 'Shortcut', 'Volume +10%', 1500 ],
+        'suara naik'      => [ 'Volume Naik',     'wpctl set-volume -l 1.2 @DEFAULT_AUDIO_SINK@ 10%+', 'Shortcut', 'Volume +10%', 1500 ],
+        'volume turun'    => [ 'Volume Turun',    'wpctl set-volume @DEFAULT_AUDIO_SINK@ 10%-',        'Shortcut', 'Volume -10%', 1500 ],
+        'kecilkan volume' => [ 'Volume Turun',    'wpctl set-volume @DEFAULT_AUDIO_SINK@ 10%-',        'Shortcut', 'Volume -10%', 1500 ],
+        'suara turun'     => [ 'Volume Turun',    'wpctl set-volume @DEFAULT_AUDIO_SINK@ 10%-',        'Shortcut', 'Volume -10%', 1500 ],
+        'mute'            => [ 'Mute Toggle',     'wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle',       'Shortcut', 'Audio Mute Toggle', 1500 ],
+        'bisukan'         => [ 'Mute Toggle',     'wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle',       'Shortcut', 'Audio Mute Toggle', 1500 ],
+        'unmute'          => [ 'Mute Toggle',     'wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle',       'Shortcut', 'Audio Mute Toggle', 1500 ],
+        'screenshot'      => [ 'Screenshot',      'grim - | wl-copy',                               'Screenshot', 'Screenshot tersalin ke clipboard', 2000 ],
+        'tangkap layar'   => [ 'Screenshot',      'grim - | wl-copy',                               'Screenshot', 'Screenshot tersalin ke clipboard', 2000 ],
+        'tutup tab'       => [ 'Tutup Tab',       'wtype -M ctrl -k w -m ctrl',                       'Shortcut', 'Tutup Tab (Ctrl+W)', 1500 ],
+        'close tab'       => [ 'Tutup Tab',       'wtype -M ctrl -k w -m ctrl',                       'Shortcut', 'Tutup Tab (Ctrl+W)', 1500 ],
+        'tab baru'        => [ 'Tab Baru',        'wtype -M ctrl -k t -m ctrl',                       'Shortcut', 'Tab Baru (Ctrl+T)', 1500 ],
+        'new tab'         => [ 'Tab Baru',        'wtype -M ctrl -k t -m ctrl',                       'Shortcut', 'Tab Baru (Ctrl+T)', 1500 ],
+        'pindah jendela'  => [ 'Pindah Jendela',  'wtype -M alt -k Tab -m alt',                       undef, undef, 0 ],
+        'alt tab'         => [ 'Pindah Jendela',  'wtype -M alt -k Tab -m alt',                       undef, undef, 0 ],
+        'layar penuh'     => [ 'Fullscreen',      'wtype -k F11',                                     undef, undef, 0 ],
+        'fullscreen'      => [ 'Fullscreen',      'wtype -k F11',                                     undef, undef, 0 ],
+        'salin'           => [ 'Salin',           'wtype -M ctrl -k c -m ctrl',                       undef, undef, 0 ],
+        'copy'            => [ 'Salin',           'wtype -M ctrl -k c -m ctrl',                       undef, undef, 0 ],
+        'tempel'          => [ 'Tempel',          'wtype -M ctrl -k v -m ctrl',                       undef, undef, 0 ],
+        'paste'           => [ 'Tempel',          'wtype -M ctrl -k v -m ctrl',                       undef, undef, 0 ],
+        'undo'            => [ 'Undo',            'wtype -M ctrl -k z -m ctrl',                       undef, undef, 0 ],
+        'urungkan'        => [ 'Undo',            'wtype -M ctrl -k z -m ctrl',                       undef, undef, 0 ],
+        'enter'           => [ 'Enter',           'wtype -k Return',                                  undef, undef, 0 ],
+        'kirim'           => [ 'Enter',           'wtype -k Return',                                  undef, undef, 0 ],
+    );
+    if (exists $map{$cmd}) {
+        my ($lbl, $sh, $nt, $nb, $ms) = @{$map{$cmd}};
+        exec_shortcut_cmd($lbl, $sh);
+        notify_hud($ms, $nt, $nb) if defined $nt;
+        return 1;
+    }
+    if ($cmd eq 'terangkan layar' || $cmd eq 'brightness naik') {
+        if (has_bin('brightnessctl')) {
+            exec_shortcut_cmd('Brightness Naik', 'brightnessctl set +10%');
+            notify_hud(1500, 'Shortcut', 'Brightness +10%');
+        }
+        return 1;
+    }
+    if ($cmd eq 'redupkan layar' || $cmd eq 'brightness turun') {
+        if (has_bin('brightnessctl')) {
+            exec_shortcut_cmd('Brightness Turun', 'brightnessctl set 10%-');
+            notify_hud(1500, 'Shortcut', 'Brightness -10%');
+        }
+        return 1;
+    }
+    return 0;
 }
 
-normalize_phonetics() {
-  local text="${1//$'\n'/ }"
-  text="${text//\"/}"
-  text=$(printf '%s' "$text" | sed -E '
-    s/^[[:space:]]+//; s/[[:space:]]+$//;
-    s/  +/ /g;
-    s/^([Bb]ukak|[Pp]uka)[[:space:]]+/buka /;
-    s/^([^,.]{3,30})([, ]+\1){1,}.*$/\1/I;
-    s/(.{3,25})([, ]+\1){1,}/\1/Ig;
-    s/^[[:space:]]+//; s/[[:space:]]+$//
-  ')
+sub close_action {
+    my ($cmd) = @_;
+    return 0 unless $cmd =~ /^(?:keluar|tutup)\s+(.+)$/;
+    my $target = $1;
+    while ($target =~ s/\s+(?:ya|dong|sih|aja|saja|nih|deh|nya|lo|loh|lah|kah|sekarang)$//) {}
 
-  # Ubah "Bukan <1-3 kata benda/app>" -> "buka ..." jika tidak ada kata sambung/pronomina negatif
-  if [[ "$text" =~ ^[Bb]ukan[[:space:]]+(.+)$ ]]; then
-    local rest="${BASH_REMATCH[1]}"
-    local rest_lower="${rest,,}"
-    rest_lower="${rest_lower//[.,!?\'\"]/}"
-    local -a words
-    read -ra words <<< "$rest_lower"
-    if [ "${#words[@]}" -ge 1 ] && [ "${#words[@]}" -le 3 ] \
-       && ! has_narrative_words "$rest_lower" \
-       && [[ ! " ${words[*]} " =~ [[:space:]](adalah|hanya|cuma|masalah|soal|karena|kalau|jika)([[:space:]]|$) ]]; then
-      text="buka $rest"
-    fi
-  fi
+    if ($target =~ /^(?:jendela|window|aplikasi|app)$/) {
+        exec_shortcut_cmd('Tutup Jendela', 'wtype -M alt -k F4 -m alt');
+        notify_hud(2000, 'Tutup Jendela', 'Menutup Jendela Aktif (Alt+F4)...');
+        return 1;
+    }
 
-  printf '%s' "$text"
+    while ($target =~ s/^(?:halaman|alaman|laman|situs|web|website|aplikasi|app)\s+//) {}
+
+    if ($target =~ /^(?:terminal|termina|terni|konsol|shell|foot)$/) {
+        if (dry_run()) {
+            print "DRY_RUN_CLOSE_TERMINAL: pkill -n -x \"foot|alacritty|kitty|wezterm-gui|xfce4-terminal\" || wtype -M alt -k F4 -m alt\n";
+        } else {
+            my $re = 'foot|alacritty|kitty|wezterm-gui|xfce4-terminal';
+            if (CORE::system('pgrep', '-x', $re) == 0) {
+                CORE::system('pkill', '-n', '-x', $re);
+            } else {
+                spawn_detached('wtype', '-M', 'alt', '-k', 'F4', '-m', 'alt');
+            }
+        }
+        notify_hud(2000, 'Tutup Aplikasi', 'Menutup Terminal...');
+        return 1;
+    }
+
+    if ($target =~ /^(?:browser|broser|proseron|peramban|zen|firefox|chrome)$/) {
+        exec_shortcut_cmd('Tutup Browser', 'wtype -M alt -k F4 -m alt');
+        notify_hud(2000, 'Tutup Aplikasi', 'Menutup Browser (Alt+F4)...');
+        return 1;
+    }
+
+    my $proc_q = $target;
+    my @m = match_app_or_web($target, 0.72);
+    if (@m) {
+        my ($m_kind, $m_disp, undef, $m_cmd) = @m;
+        if ($m_kind eq 'APP') {
+            ($proc_q) = split /\s+/, $m_cmd, 2;
+            $proc_q = basename($proc_q);
+        } elsif ($m_kind eq 'WEB') {
+            exec_shortcut_cmd('Tutup Tab Web', 'wtype -M ctrl -k w -m ctrl');
+            notify_hud(2000, 'Tutup Web', "Menutup Tab $m_disp (Ctrl+W)...");
+            return 1;
+        }
+    }
+
+    my $proc_lower = lc($proc_q);
+    if ($proc_lower =~ $PROTECTED_PROCS_RE || $proc_lower =~ /(?:labwc|dinit|pipewire|wireplumber|whisper|xwayland|systemd|elogind|dbus)/) {
+        notify_hud(2500, 'Dilindungi', "Proses sistem $proc_q tidak boleh dimatikan.");
+        return 1;
+    }
+
+    if (dry_run()) {
+        printf "DRY_RUN_CLOSE_APP: pgrep/pkill -TERM/-KILL -fi \"%s\" || wtype -M alt -k F4 -m alt\n", $proc_q;
+        notify_hud(2000, 'Tutup Aplikasi', "Menghentikan $proc_q...");
+        return 1;
+    }
+
+    if (CORE::system('pgrep', '-fi', $proc_q) == 0) {
+        CORE::system('pkill', '-TERM', '-fi', $proc_q);
+        usleep(150_000);
+        CORE::system('pkill', '-KILL', '-fi', $proc_q) if CORE::system('pgrep', '-fi', $proc_q) == 0;
+    } else {
+        spawn_detached('wtype', '-M', 'alt', '-k', 'F4', '-m', 'alt');
+    }
+    notify_hud(2000, 'Tutup Aplikasi', "Menghentikan $proc_q...");
+    return 1;
 }
 
-is_hallucination() {
-  local raw="$1"
-  local trimmed="${raw#"${raw%%[![:space:]]*}"}"
-  trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
-  [ -z "$trimmed" ] && return 0
-  if [[ "$trimmed" =~ ^(\[.*\]|\(.*\)|\<.*\>)$ ]]; then
-    return 0
-  fi
+sub universal_local_resolver {
+    my ($raw, $allow_split) = @_;
+    $allow_split //= 1;
 
-  local alnum="${trimmed//[^[:alnum:]]/}"
-  [ "${#alnum}" -lt 2 ] && return 0
+    my $cmd_lower = canonicalize_action_phrase($raw) // return 0;
+    return 1 if shortcut_action($cmd_lower);
 
-  local lower="${trimmed,,}"
-  lower="${lower//[.,!?\"\'():;]/ }"
-  local -a words
-  read -ra words <<< "$lower"
-  local clean="${words[*]}"
+    # 0a. Web search
+    if ($cmd_lower =~ /^(?:cari|search|putar|play)\s+(.+)\s+di\s+(?:youtube|yutub)$/) {
+        my $q = $1;
+        launch_browser('https://www.youtube.com/results?search_query=' . urlencode($q));
+        notify_hud(2500, 'Pencarian YouTube', $q);
+        return 1;
+    } elsif ($cmd_lower =~ /^(?:cari|search)\s+di\s+(?:youtube|yutub)\s+(.+)$/ || $cmd_lower =~ /^buka\s+(?:youtube|yutub)\s+(.+)$/) {
+        my $q = $1;
+        launch_browser('https://www.youtube.com/results?search_query=' . urlencode($q));
+        notify_hud(2500, 'Pencarian YouTube', $q);
+        return 1;
+    } elsif ($cmd_lower =~ /^(?:cari|search)\s+(.+)\s+di\s+(?:wikipedia|wiki)$/) {
+        my $q = $1;
+        launch_browser('https://id.wikipedia.org/w/index.php?search=' . urlencode($q));
+        notify_hud(2500, 'Pencarian Wikipedia', $q);
+        return 1;
+    } elsif ($cmd_lower =~ /^(?:cari|search)\s+di\s+(?:wikipedia|wiki)\s+(.+)$/) {
+        my $q = $1;
+        launch_browser('https://id.wikipedia.org/w/index.php?search=' . urlencode($q));
+        notify_hud(2500, 'Pencarian Wikipedia', $q);
+        return 1;
+    } elsif (
+        $cmd_lower =~ /^(?:cari|search)\s+(.+)\s+di\s+google$/
+        || $cmd_lower =~ /^(?:cari|search)\s+di\s+google\s+(.+)$/
+        || (!has_narrative_words($cmd_lower) && $cmd_lower =~ /^(?:cari|search)\s+(.+)$/)
+    ) {
+        my $q = $1;
+        launch_browser('https://www.google.com/search?q=' . urlencode($q));
+        notify_hud(2500, 'Pencarian Google', $q);
+        return 1;
+    }
 
-  case "$clean" in
-    ""|"thank you"|"thanks"|"thanks for watching"|"thank you for watching"|"terima kasih"|"terima kasih sudah menonton"|"terima kasih telah menonton"|"subtitles"|"subtitle"|"subtitles by amara org"|"amara"|"amara org"|"mbc"|"watching"|"subscribe"|"like and subscribe"|"you"|"silence"|"musik"|"music"|"berbicara"|"suara di atas")
-      return 0 ;;
-  esac
-  if [[ "$clean" == *"amara org"* ]] || [[ "$clean" == *"subtitles by"* ]] || [[ "$clean" == *"transkripsi ucapan bahasa indonesia"* ]]; then
-    return 0
-  fi
-  return 1
+    my $is_open  = ($cmd_lower =~ /^(?:buka|putar|play|cari|search)(?:\s|$)/) ? 1 : 0;
+    my $is_close = ($cmd_lower =~ /^(?:keluar|tutup)(?:\s|$)/) ? 1 : 0;
+    my $is_sys   = ($cmd_lower =~ /^(?:update|perbarui|upgrade|cek|periksa|restart)(?:\s|$)/) ? 1 : 0;
+    return 0 if !$is_open && !$is_close && !$is_sys;
+
+    if (has_narrative_words($cmd_lower)) {
+        return 0 unless $allow_split && ($cmd_lower =~ / dan / || $cmd_lower =~ / lalu /);
+    }
+
+    if ($is_close) {
+        return close_action($cmd_lower) ? 1 : 0;
+    }
+
+    # 1. Terminal + update / subcmd
+    if (
+        $cmd_lower =~ /(?:buka|open|launch|blondes|lunch|laun|start)\s+(?:terminal|konsol|shell|foot).*(?:update|upgrade|perbarui)/
+        || $cmd_lower =~ /^(?:update|upgrade|perbarui)\s+(?:sistem|system|paket|package|packages|arch|artix)(?:\s|$)/
+    ) {
+        launch_terminal_cmd('sudo pacman -Syu', 1);
+        notify_hud(2500, 'Aksi Instan', 'Terminal: sudo pacman -Syu');
+        return 1;
+    }
+
+    my $raw_subcmd = '';
+    if ($cmd_lower =~ /^(?:buka|open|launch|blondes|lunch|laun)\s+(?:terminal|konsol|shell|foot)\s+(?:dan|lalu|and|then)\s+(?:cek|check|lihat|jalankan|run|tampilkan)\s+(.+)$/) {
+        $raw_subcmd = $1;
+    } elsif ($cmd_lower =~ /^(?:jalankan|run|eksekusi|cek|check|lihat)\s+(.+)\s+di\s+(?:terminal|konsol|shell|foot)$/) {
+        $raw_subcmd = $1;
+    }
+    if ($raw_subcmd ne '') {
+        my $resolved = resolve_terminal_subcmd($raw_subcmd) // return 0;
+        launch_terminal_cmd($resolved, 1);
+        notify_hud(2500, 'Aksi Instan', "Terminal: $resolved");
+        return 1;
+    }
+
+    # 2. Core system actions
+    if ($cmd_lower =~ /^(?:buka browser|buka broser|buka proseron|buka peramban)$/) {
+        launch_browser();
+        notify_hud(2000, 'Aksi Instan', 'Membuka Browser...');
+        return 1;
+    } elsif ($cmd_lower =~ /^(?:buka terminal|buka termina|buka terni|buka konsol|buka shell)$/) {
+        launch_terminal();
+        notify_hud(2000, 'Aksi Instan', 'Membuka Terminal...');
+        return 1;
+    } elsif ($cmd_lower =~ /^(?:buka folder|open folder|buka file|buka file manager|buka home|buka direktori)$/) {
+        open_dir($home);
+        notify_hud(2000, 'Aksi Instan', 'Membuka Folder Home...');
+        return 1;
+    } elsif ($cmd_lower =~ /^(?:buka folder download|buka folder downloads|buka download|buka downloads|buka unduhan|open downloads)$/) {
+        open_dir("$home/Downloads");
+        notify_hud(2000, 'Aksi Instan', 'Membuka Folder Downloads...');
+        return 1;
+    } elsif ($cmd_lower =~ /^(?:buka folder dokumen|buka folder documents|buka dokumen|buka documents|open documents)$/) {
+        open_dir("$home/Documents");
+        notify_hud(2000, 'Aksi Instan', 'Membuka Folder Documents...');
+        return 1;
+    } elsif ($cmd_lower =~ /^(?:buka config|buka konfigurasi|buka konfig)$/) {
+        open_dir("$home/.config");
+        notify_hud(2000, 'Aksi Instan', 'Membuka Folder Config...');
+        return 1;
+    } elsif ($cmd_lower =~ /^(?:buka bashrc|buka basersi)$/) {
+        my $ed = $ENV{EDITOR} // 'micro';
+        launch_terminal_cmd("$ed \"$home/.bashrc\"", 0);
+        notify_hud(2000, 'Aksi Instan', 'Membuka ~/.bashrc...');
+        return 1;
+    } elsif ($cmd_lower =~ /^(?:buka config labwc|buka pengaturan labwc|buka konfigurasi labwc|buka labwc)$/) {
+        open_dir("$home/.config/labwc");
+        notify_hud(2000, 'Aksi Instan', 'Membuka Config labwc...');
+        return 1;
+    } elsif ($cmd_lower =~ /^(?:buka launcher|buka fuzzel|open fuzzel|buka menu|buka aplikasi)$/) {
+        if (dry_run()) {
+            print "DRY_RUN_APP: fuzzel\n";
+        } else {
+            spawn_detached('fuzzel');
+        }
+        notify_hud(2000, 'Aksi Instan', 'Membuka Fuzzel...');
+        return 1;
+    }
+
+    # 3. Multi-action split by dan / lalu
+    if ($allow_split && ($cmd_lower =~ / dan / || $cmd_lower =~ / lalu /)) {
+        my @clauses = grep { $_ ne '' } split /\s+(?:dan|lalu)\s+/, $cmd_lower;
+        my ($any_matched, $all_matched) = (0, 1);
+        for my $cl (@clauses) {
+            local $ENV{VOICE_DRY_RUN} = 1;
+            my $ok = do {
+                open my $null, '>', '/dev/null';
+                my $old = select($null);
+                my $r = universal_local_resolver($cl, 0);
+                select($old);
+                close $null;
+                $r;
+            };
+            if ($ok) { $any_matched = 1; } else { $all_matched = 0; last; }
+        }
+        if ($any_matched && $all_matched) {
+            universal_local_resolver($_, 0) for @clauses;
+            return 1;
+        }
+    }
+
+    # 4. Dynamic dir / desktop / binary / web resolution
+    if ($cmd_lower =~ /^(?:buka|open|jalankan|launch|blondes|lunch|laun|start)\s+(.+)$/) {
+        my $target = $1;
+        while ($target =~ s/^(?:tolong|coba|dong|sih|halaman|alaman|laman|situs|web|website|aplikasi|app)\s+//) {}
+        while ($target =~ s/\s+(?:ya|dong|sih|aja|saja|nih|deh|nya|lo|loh|lah|kah|sekarang)$//) {}
+        (my $folder_name = $target) =~ s/^folder\s+//;
+
+        for my $d ("$home/$folder_name", "$home/" . ucfirst($folder_name)) {
+            if (-d $d) {
+                open_dir($d);
+                notify_hud(2000, 'Aksi Instan', "Membuka $d");
+                return 1;
+            }
+        }
+
+        my @m = match_app_or_web($target, 0.72);
+        if (@m) {
+            my ($kind, $disp, $tflag, $exec_c) = @m;
+            if ($kind eq 'WEB') {
+                launch_browser($exec_c);
+                notify_hud(2000, 'Aksi Instan', "Membuka $disp");
+                return 1;
+            } elsif ($kind eq 'APP') {
+                if ($tflag eq '1') {
+                    launch_terminal_cmd($exec_c, 0);
+                } else {
+                    if (dry_run()) {
+                        printf "DRY_RUN_DESKTOP_APP [%s]: %s\n", $disp, $exec_c;
+                    } else {
+                        spawn_detached('sh', '-c', $exec_c);
+                    }
+                }
+                notify_hud(2000, 'Aksi Instan', "Menjalankan $disp");
+                return 1;
+            }
+        }
+
+        if ($target =~ /^[a-z0-9._-]+$/ && has_bin($target)) {
+            if (dry_run()) {
+                printf "DRY_RUN_APP: %s\n", $target;
+            } else {
+                spawn_detached($target);
+            }
+            notify_hud(2000, 'Aksi Instan', "Menjalankan $target");
+            return 1;
+        }
+    }
+
+    # 5. Short keyword fallback
+    if ($allow_split && $is_open) {
+        my @kw = split /\s+/, $cmd_lower;
+        if (@kw >= 1 && @kw <= 4 && !has_narrative_words($cmd_lower)) {
+            my $padded = ' ' . join(' ', @kw) . ' ';
+            if ($padded =~ /\s(?:terminal|konsol|shell)\s/) {
+                launch_terminal();
+                notify_hud(2000, 'Aksi Instan', 'Membuka Terminal...');
+                return 1;
+            }
+            if ($padded =~ /\s(?:browser|zen|firefox|chrome)\s/) {
+                launch_browser();
+                notify_hud(2000, 'Aksi Instan', 'Membuka Browser...');
+                return 1;
+            }
+            if ($padded =~ /\s(?:fuzzel|launcher)\s/) {
+                dry_run() ? print("DRY_RUN_APP: fuzzel\n") : spawn_detached('fuzzel');
+                notify_hud(2000, 'Aksi Instan', 'Membuka Fuzzel...');
+                return 1;
+            }
+            my $last_w = $kw[-1];
+            if (length($last_w) >= 4) {
+                my @m = match_app_or_web($last_w, 0.74);
+                if (@m && $m[0] eq 'WEB') {
+                    launch_browser($m[3]);
+                    notify_hud(2000, 'Aksi Instan', "Membuka $m[1]");
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
 }
 
-process_audio_file() {
-  local input_wav="$1" force_ai="${2:-0}" delete_input="${3:-0}"
-  local target_wav="$input_wav" raw_out="" raw_text="" stt_prompt=""
-
-  if [ ! -s "$input_wav" ]; then
-    [ "$delete_input" -eq 1 ] && rm -f "$input_wav"
-    return 1
-  fi
-
-  if command -v ffmpeg >/dev/null 2>&1; then
-    if ffmpeg -y -hide_banner -loglevel error -i "$input_wav" \
-      -af "highpass=f=120,lowpass=f=7600,acompressor=threshold=-20dB:ratio=2.5:attack=3:release=50:makeup=2dB,silenceremove=start_periods=1:start_duration=0.05:start_threshold=-42dB:start_silence=0.12:stop_periods=1:stop_duration=0.25:stop_threshold=-42dB" \
-      -ar 16000 -ac 1 -c:a pcm_s16le "$CLEAN_WAV" 2>/dev/null; then
-      if [ -f "$CLEAN_WAV" ] && [ "$(wc -c < "$CLEAN_WAV")" -lt 3200 ]; then
-        rm -f "$CLEAN_WAV"
-        [ "$delete_input" -eq 1 ] && rm -f "$input_wav"
-        notify_hud 1500 "Voice AI" "Suara tidak terdengar jelas."
-        return 0
-      fi
-      [ -s "$CLEAN_WAV" ] && target_wav="$CLEAN_WAV"
-    fi
-  fi
-
-  stt_prompt="Transkripsi ucapan Bahasa Indonesia dan istilah komputer secara akurat."
-  if curl -sf --noproxy '*' --connect-timeout 1 "http://127.0.0.1:$PORT/" >/dev/null 2>&1; then
-    raw_out=$(curl -s --noproxy '*' --connect-timeout 1 --max-time 4 "http://127.0.0.1:$PORT/inference" \
-      -F "file=@$target_wav" \
-      -F "language=id" \
-      -F "beam_size=1" \
-      -F "best_of=1" \
-      -F "max_tokens=40" \
-      -F "max_context=0" \
-      -F "audio_ctx=256" \
-      -F "no_timestamps=true" \
-      -F "temperature=0.0" \
-      -F "temperature_inc=0.0" \
-      -F "entropy_thold=2.40" \
-      -F "logprob_thold=-1.00" \
-      -F "no_speech_thold=0.65" \
-      -F "prompt=$stt_prompt" \
-      -F "response_format=text")
-  else
-    raw_out=$(whisper-cli -m "$MODEL" -l id -t 2 -bs 1 -bo 1 --audio-ctx 256 --max-context 0 --no-timestamps -et 2.40 -lpt -1.00 -nth 0.65 --prompt "$stt_prompt" -f "$target_wav" 2>/dev/null)
-  fi
-
-  rm -f "$CLEAN_WAV"
-  [ "$delete_input" -eq 1 ] && rm -f "$input_wav"
-
-  raw_text=$(normalize_phonetics "$raw_out")
-
-  if is_hallucination "$raw_text"; then
-    notify_hud 1500 "Voice AI" "Suara tidak terdengar jelas."
-    return 0
-  fi
-
-  # 1. Fast-Path & Keyword-Anchored Local Resolver (0 ms tanpa AI)
-  if universal_local_resolver "$raw_text"; then
-    [ "${VOICE_DRY_RUN:-0}" -eq 0 ] && printf '%s' "$raw_text" | wl-copy
-    return 0
-  fi
-
-  # 2. Mode Tanya / Hitung / Asisten Pintar (anti-halu: jawab singkat atau BELUM_PASTI)
-  if is_question_or_calc "$raw_text"; then
-    run_smart_assistant "$raw_text"
-    return 0
-  fi
-
-  # 3. Jalur AI Action Reasoner untuk perintah aksi bebas, atau Mode Asisten saat --ai
-  if is_free_command "$raw_text"; then
-    run_action_ai "$raw_text"
-    return 0
-  elif [ "$force_ai" -eq 1 ]; then
-    run_smart_assistant "$raw_text"
-    return 0
-  fi
-
-  # 4. Mode Dikte Keseharian: ketik langsung apa adanya TANPA memanggil tgpt
-  if [ "${VOICE_DRY_RUN:-0}" -eq 1 ]; then
-    printf 'DRY_RUN_DICTATION: %s\n' "$raw_text"
-  else
-    printf '%s' "$raw_text" | wl-copy
-    wtype -d 0 "$raw_text"
-  fi
-  notify_hud 2500 "Selesai (Dikte)" "$raw_text"
-  return 0
+sub clean_tgpt_out {
+    my ($raw) = @_;
+    my ($line) = split /\n/, ($raw // ''), 2;
+    $line //= '';
+    $line =~ s/^\s+|\s+$//g;
+    return undef if $line eq '' || $line =~ /Some error has occurred|FreeUsageLimitError/ || $line =~ /^\{/;
+    return $line;
 }
 
-if [ -n "$PROCESS_FILE" ]; then
-  process_audio_file "$PROCESS_FILE" "$FORCE_AI" 0
-  exit $?
-fi
+sub is_free_command {
+    my ($raw) = @_;
+    my $canon = canonicalize_action_phrase($raw) // return 0;
+    my @words = split /\s+/, $canon;
+    return 0 unless @words;
+    return 0 if has_narrative_words($canon);
+    return 1 if $canon =~ /^(?:buka|keluar|tutup|putar|play|cari|search|update|perbarui|upgrade|cek|periksa|restart)(?:\s|$)/;
+    if (@words >= 2 && @words <= 6 && " $canon " =~ /\s(?:terminal|browser|folder|file|config|bashrc|update|sistem|youtube|whatsapp|wikipedia|google|cari|putar|musik|video|wifi|bluetooth|volume|audio|layar|aplikasi|app)\s/) {
+        return 1;
+    }
+    return 0;
+}
 
-if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then
-  rec_pid=$(cat "$PID_FILE" 2>/dev/null)
-  [ -f "$AI_FLAG_FILE" ] && FORCE_AI=1
-  rm -f "$AI_FLAG_FILE"
+sub verify_ai_command {
+    my ($raw_ai) = @_;
+    my @ne = grep { /\S/ } split /\n/, ($raw_ai // '');
+    return undef unless @ne == 1;
+    my $line = $ne[0];
+    $line =~ s/^\s+|\s+$//g;
+    return undef unless $line =~ /^VALID\|(.*)$/;
+    my $cmd = $1;
+    $cmd =~ s/^\s+|\s+$//g;
+    return undef if length($cmd) < 5 || length($cmd) > 140;
+    return undef if $cmd =~ /[;|&`><]|\$\(/;
 
-  kill -TERM "$rec_pid" 2>/dev/null
-  wait "$rec_pid" 2>/dev/null
-  rm -f "$PID_FILE"
+    my $cl = lc($cmd);
+    return undef if $cl =~ /(?:^|\s)(?:rm|dd|mkfs|chmod|chown|shutdown|reboot|killall|labwc|dinit)(?:\s|$)/ || $cl =~ /pkill -9/;
+    return $cmd if $cmd =~ /^(?:nohup |wtype |wpctl |brightnessctl |xdg-open |grim )/;
+    return undef;
+}
 
-  pw-play /usr/share/sounds/freedesktop/stereo/message.oga >/dev/null 2>&1 &
-  notify_hud 2000 "Voice AI: Memproses..." "Menganalisis audio..."
+sub is_strict_action_prefix {
+    my ($raw) = @_;
+    my $canon = canonicalize_action_phrase($raw) // return 0;
+    return $canon =~ /^(?:buka|tutup|keluar)(?:\s|$)/;
+}
 
-  process_audio_file "$RAW_WAV" "$FORCE_AI" 1
-  exit $?
-else
-  pkill -TERM -f "pw-record.*voice-act-raw\.wav" 2>/dev/null || true
-  rm -f "$RAW_WAV" "$CLEAN_WAV" "$PID_FILE" "$AI_FLAG_FILE"
-  [ "$FORCE_AI" -eq 1 ] && : > "$AI_FLAG_FILE"
-  ensure_mic >/dev/null 2>&1 &
-  build_apps_cache >/dev/null 2>&1 &
-  start_server
-  pw-play /usr/share/sounds/freedesktop/stereo/message-new-instant.oga >/dev/null 2>&1 &
-  sleep 0.10
-  pw-record --rate=16000 --channels=1 --format=s16 "$RAW_WAV" >/dev/null 2>&1 &
-  echo $! > "$PID_FILE"
-  notify-send -r 995 -a "voice-hud" -t 15000 "Merekam..." "Bicara setelah ding, Super+g untuk selesai." >/dev/null 2>&1 &
-fi
+sub is_question_or_calc {
+    my ($raw) = @_;
+    my $lower = lc($raw);
+    $lower =~ s/[.,!?"'():;]/ /g;
+    my @words = grep { $_ ne '' } split /\s+/, $lower;
+    return 0 if @words < 2;
+    my $joined = join(' ', @words);
+    return $joined =~ /^(?:tanya|jelaskan|hitung|berapa|apa|siapa|kapan|dimana|di\s+mana|mengapa|kenapa|bagaimana)\s+.+/;
+}
+
+sub local_calc {
+    my ($raw) = @_;
+    my $expr = lc($raw);
+    $expr =~ s/[.,!?"'():;]/ /g;
+    $expr =~ s/^\s+|\s+$//g;
+    $expr =~ s/^(?:hitung|berapa)\s+//;
+    $expr =~ s/\b(?:tambah|ditambah|plus)\b/+/g;
+    $expr =~ s/\b(?:kurang|dikurangi|minus)\b/-/g;
+    $expr =~ s/\b(?:kali|dikali|x)\b/*/g;
+    $expr =~ s/\b(?:bagi|dibagi)\b/\//g;
+    $expr =~ s/\bpersen\b/\/100/g;
+    $expr =~ s/\s+//g;
+    return undef unless $expr =~ /^\d+(?:\.\d+)?(?:[+*\/-]\d+(?:\.\d+)?)+$/;
+    return undef if $expr =~ /\/0(?:[^0-9.]|$)/;
+    my $val = eval $expr;
+    return undef if $@ || !defined $val;
+    return sprintf('%.6g', $val);
+}
+
+sub run_smart_assistant {
+    my ($raw_text) = @_;
+    my $calc_ans = local_calc($raw_text);
+    if (defined $calc_ans) {
+        if (dry_run()) {
+            printf "DRY_RUN_LOCAL_CALC: %s = %s\n", $raw_text, $calc_ans;
+        } else {
+            wl_copy_text($calc_ans);
+        }
+        notify_hud(8000, 'Hasil Hitung', $calc_ans);
+        return;
+    }
+
+    if (!has_bin('tgpt')) {
+        notify_hud(3000, 'Asisten AI', 'Belum dapat memastikan jawaban untuk pertanyaan tersebut.');
+        return;
+    }
+
+    my $qa_prompt = 'Kamu asisten faktual berbahasa Indonesia. Jawab pertanyaan user dengan ringkas dan padat (maksimal 2 kalimat). DILARANG keras mengarang fakta, angka, tanggal, nama, spesifikasi, atau klaim yang tidak pasti. Jika tidak yakin atau menyangkut informasi terkini/tidak diketahui pasti, wajib jawab persis: BELUM_PASTI';
+    my $qa_raw = run_capture('timeout', '2.2', 'tgpt', '-q', '--provider', ($ENV{AI_PROVIDER} // 'pollinations'), '--preprompt', $qa_prompt, $raw_text);
+    (my $qa_clean = $qa_raw) =~ s/\s+/ /g;
+    $qa_clean =~ s/^\s+|\s+$//g;
+
+    if ($qa_clean eq '' || $qa_clean =~ /Some error has occurred|FreeUsageLimitError/ || $qa_clean =~ /^\{/ || uc($qa_clean) =~ /BELUM_PASTI/) {
+        notify_hud(3500, 'Asisten AI', 'Belum dapat memastikan jawaban untuk pertanyaan tersebut.');
+        return;
+    }
+
+    dry_run() ? printf("DRY_RUN_ASSISTANT_ANSWER: %s\n", $qa_clean) : wl_copy_text($qa_clean);
+    notify_hud(10000, 'Asisten AI', $qa_clean);
+}
+
+sub run_action_ai {
+    my ($raw_text) = @_;
+    if (!has_bin('tgpt')) {
+        if (is_strict_action_prefix($raw_text)) {
+            notify_hud(2500, 'Voice AI', 'Perintah tidak yakin (dibatalkan)');
+        } else {
+            if (dry_run()) {
+                printf "DRY_RUN_AI_FALLBACK_DICTATE: %s\n", $raw_text;
+            } else {
+                wl_copy_text($raw_text);
+                CORE::system('wtype', '-d', '0', $raw_text);
+            }
+            notify_hud(2500, 'Selesai (Dikte)', $raw_text);
+        }
+        return;
+    }
+
+    my $action_prompt = "Kamu adalah Action-Typo & Command Validator Closed-World untuk Artix Linux (Wayland/labwc). Transkripsi user: '$raw_text'. Tugasmu HANYA membenarkan typo nama aksi/aplikasi dan memetakannya ke perintah komputer jika yakin >= 85%. Pilih HANYA satu format persis (tanpa penjelasan/markdown/kutip): 1) VALID|<perintah_aman> (misal VALID|nohup zen-browser https://id.wikipedia.org & atau VALID|wtype -M alt -k F4 -m alt). 2) INVALID jika itu obrolan keseharian atau meragukan. DILARANG mengarang domain/aplikasi fiktif.";
+    my $ai_raw = run_capture('timeout', '1.8', 'tgpt', '-q', '--provider', ($ENV{AI_PROVIDER} // 'pollinations'), '--preprompt', $action_prompt, $raw_text);
+
+    if (defined clean_tgpt_out($ai_raw)) {
+        my $safe_cmd = verify_ai_command($ai_raw);
+        if (defined $safe_cmd) {
+            dry_run() ? printf("DRY_RUN_AI_VALID_CMD: %s\n", $safe_cmd) : spawn_detached('sh', '-c', $safe_cmd);
+            notify_hud(2500, 'Perintah AI', $safe_cmd);
+            return;
+        }
+    }
+
+    if (is_strict_action_prefix($raw_text)) {
+        notify_hud(2500, 'Voice AI', 'Perintah tidak yakin (dibatalkan)');
+        return;
+    }
+
+    if (dry_run()) {
+        printf "DRY_RUN_AI_INVALID_DICTATE: %s\n", $raw_text;
+    } else {
+        wl_copy_text($raw_text);
+        CORE::system('wtype', '-d', '0', $raw_text);
+    }
+    notify_hud(2500, 'Selesai (Dikte)', $raw_text);
+}
+
+sub normalize_phonetics {
+    my ($t) = @_;
+    $t //= '';
+    $t =~ s/\n/ /g;
+    $t =~ s/"//g;
+    $t =~ s/^\s+|\s+$//g;
+    $t =~ s/\s+/ /g;
+    $t =~ s/^(?:[Bb]ukak|[Pp]uka)\s+/buka /;
+    $t =~ s/^([^,.]{3,30})(?:[, ]+\1)+.*$/$1/i;
+    $t =~ s/(.{3,25})(?:[, ]+\1)+/$1/ig;
+    $t =~ s/^\s+|\s+$//g;
+
+    if ($t =~ /^[Bb]ukan\s+(.+)$/) {
+        my $rest = $1;
+        (my $rl = lc($rest)) =~ s/[.,!?'"]//g;
+        my @w = grep { $_ ne '' } split /\s+/, $rl;
+        if (@w >= 1 && @w <= 3 && !has_narrative_words($rl) && $rl !~ /\b(?:adalah|hanya|cuma|masalah|soal|karena|kalau|jika)\b/) {
+            $t = "buka $rest";
+        }
+    }
+    return $t;
+}
+
+sub is_hallucination {
+    my ($raw) = @_;
+    (my $trimmed = $raw // '') =~ s/^\s+|\s+$//g;
+    return 1 if $trimmed eq '';
+    return 1 if $trimmed =~ /^(?:\[.*\]|\(.*\)|\<.*\>)$/;
+    (my $alnum = $trimmed) =~ s/[^[:alnum:]]//g;
+    return 1 if length($alnum) < 2;
+
+    my $lower = lc($trimmed);
+    $lower =~ s/[.,!?"'():;]/ /g;
+    my $clean = join(' ', grep { $_ ne '' } split(/\s+/, $lower));
+
+    my %hallu = map { $_ => 1 } (
+        '', 'thank you', 'thanks', 'thanks for watching', 'thank you for watching',
+        'terima kasih', 'terima kasih sudah menonton', 'terima kasih telah menonton',
+        'subtitles', 'subtitle', 'subtitles by amara org', 'amara', 'amara org',
+        'mbc', 'watching', 'subscribe', 'like and subscribe', 'you', 'silence',
+        'musik', 'music', 'berbicara', 'suara di atas',
+    );
+    return 1 if $hallu{$clean};
+    return 1 if $clean =~ /amara org|subtitles by|transkripsi ucapan bahasa indonesia/;
+    return 0;
+}
+
+sub process_audio_file {
+    my ($input_wav, $force_ai, $delete_input) = @_;
+    $force_ai     //= 0;
+    $delete_input //= 0;
+
+    if (!-s $input_wav) {
+        CORE::unlink($input_wav) if $delete_input;
+        return 1;
+    }
+
+    my $target_wav = $input_wav;
+    if (has_bin('ffmpeg')) {
+        my $rc = CORE::system(
+            'ffmpeg', '-y', '-hide_banner', '-loglevel', 'error', '-i', $input_wav,
+            '-af', 'highpass=f=120,lowpass=f=7600,acompressor=threshold=-20dB:ratio=2.5:attack=3:release=50:makeup=2dB,silenceremove=start_periods=1:start_duration=0.05:start_threshold=-42dB:start_silence=0.12:stop_periods=1:stop_duration=0.25:stop_threshold=-42dB',
+            '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', $CLEAN_WAV,
+        );
+        if ($rc == 0) {
+            if (-f $CLEAN_WAV && (-s $CLEAN_WAV) < 3200) {
+                CORE::unlink($CLEAN_WAV);
+                CORE::unlink($input_wav) if $delete_input;
+                notify_hud(1500, 'Voice AI', 'Suara tidak terdengar jelas.');
+                return 0;
+            }
+            $target_wav = $CLEAN_WAV if -s $CLEAN_WAV;
+        }
+    }
+
+    my $stt_prompt = 'Transkripsi ucapan Bahasa Indonesia dan istilah komputer secara akurat.';
+    my $raw_out    = '';
+    my $srv_rc     = CORE::system('curl', '-sf', '--noproxy', '*', '--connect-timeout', '1', '-o', '/dev/null', "http://127.0.0.1:$PORT/");
+    if ($srv_rc == 0) {
+        $raw_out = run_capture(
+            'curl', '-s', '--noproxy', '*', '--connect-timeout', '1', '--max-time', '4',
+            "http://127.0.0.1:$PORT/inference",
+            '-F', "file=\@$target_wav", '-F', 'language=id', '-F', 'beam_size=1', '-F', 'best_of=1',
+            '-F', 'max_tokens=40', '-F', 'max_context=0', '-F', 'audio_ctx=256', '-F', 'no_timestamps=true',
+            '-F', 'temperature=0.0', '-F', 'temperature_inc=0.0', '-F', 'entropy_thold=2.40',
+            '-F', 'logprob_thold=-1.00', '-F', 'no_speech_thold=0.65', '-F', "prompt=$stt_prompt",
+            '-F', 'response_format=text',
+        );
+    } else {
+        $raw_out = run_capture(
+            'whisper-cli', '-m', $MODEL, '-l', 'id', '-t', '2', '-bs', '1', '-bo', '1',
+            '--audio-ctx', '256', '--max-context', '0', '--no-timestamps',
+            '-et', '2.40', '-lpt', '-1.00', '-nth', '0.65', '--prompt', $stt_prompt, '-f', $target_wav,
+        );
+    }
+
+    CORE::unlink($CLEAN_WAV) if -e $CLEAN_WAV;
+    CORE::unlink($input_wav) if $delete_input && -e $input_wav;
+
+    my $raw_text = normalize_phonetics($raw_out);
+    if (is_hallucination($raw_text)) {
+        notify_hud(1500, 'Voice AI', 'Suara tidak terdengar jelas.');
+        return 0;
+    }
+
+    if (universal_local_resolver($raw_text, 1)) {
+        wl_copy_text($raw_text) unless dry_run();
+        return 0;
+    }
+
+    if (is_question_or_calc($raw_text)) {
+        run_smart_assistant($raw_text);
+        return 0;
+    }
+
+    if (is_free_command($raw_text)) {
+        run_action_ai($raw_text);
+        return 0;
+    } elsif ($force_ai) {
+        run_smart_assistant($raw_text);
+        return 0;
+    }
+
+    if (dry_run()) {
+        printf "DRY_RUN_DICTATION: %s\n", $raw_text;
+    } else {
+        wl_copy_text($raw_text);
+        CORE::system('wtype', '-d', '0', $raw_text);
+    }
+    notify_hud(2500, 'Selesai (Dikte)', $raw_text);
+    return 0;
+}
+
+if ($PROCESS_FILE ne '') {
+    exit process_audio_file($PROCESS_FILE, $FORCE_AI, 0);
+}
+
+my $rec_pid = 0;
+if (-f $PID_FILE && CORE::open(my $pfh, '<', $PID_FILE)) {
+    chomp($rec_pid = <$pfh> // '');
+    CORE::close $pfh;
+}
+
+if ($rec_pid =~ /^\d+$/ && $rec_pid > 0 && CORE::kill(0, $rec_pid)) {
+    $FORCE_AI = 1 if -f $AI_FLAG_FILE;
+    CORE::unlink($AI_FLAG_FILE) if -e $AI_FLAG_FILE;
+    CORE::kill('TERM', $rec_pid);
+    waitpid($rec_pid, 0);
+    CORE::unlink($PID_FILE) if -e $PID_FILE;
+
+    spawn_detached('pw-play', '/usr/share/sounds/freedesktop/stereo/message.oga');
+    notify_hud(2000, 'Voice AI: Memproses...', 'Menganalisis audio...');
+    exit process_audio_file($RAW_WAV, $FORCE_AI, 1);
+} else {
+    CORE::system('pkill', '-TERM', '-f', 'pw-record.*voice-act-raw\.wav');
+    CORE::unlink($_) for grep { -e $_ } ($RAW_WAV, $CLEAN_WAV, $PID_FILE, $AI_FLAG_FILE);
+    if ($FORCE_AI) {
+        open my $afh, '>', $AI_FLAG_FILE;
+        close $afh;
+    }
+    if (CORE::fork() == 0) {
+        setsid();
+        ensure_mic();
+        POSIX::_exit(0);
+    }
+    if (CORE::fork() == 0) {
+        setsid();
+        build_apps_cache();
+        POSIX::_exit(0);
+    }
+    start_server();
+    spawn_detached('pw-play', '/usr/share/sounds/freedesktop/stereo/message-new-instant.oga');
+    usleep(100_000);
+    my $rpid = spawn_detached('pw-record', '--rate=16000', '--channels=1', '--format=s16', $RAW_WAV);
+    open my $wfh, '>', $PID_FILE;
+    print {$wfh} "$rpid\n" if defined $rpid;
+    close $wfh;
+    spawn_detached('notify-send', '-r', '995', '-a', 'voice-hud', '-t', '15000', 'Merekam...', 'Bicara setelah ding, Super+g untuk selesai.');
+}

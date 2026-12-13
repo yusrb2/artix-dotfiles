@@ -1,22 +1,45 @@
-#!/bin/sh
-STATE="/tmp/focus-mode.active"
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use autodie;
+use POSIX qw(setsid);
+use Time::HiRes qw(usleep);
 
-if [ -f "$STATE" ]; then
-    rm -f "$STATE"
-    makoctl mode -r do-not-disturb >/dev/null 2>&1 || true
-    if [ ! -f "/tmp/caffeine.active" ] && ! pgrep -u "$USER" -x swayidle >/dev/null 2>&1; then
-        setsid -f swayidle -w \
-            timeout 300 'gtklock -d' \
-            timeout 600 'wlopm --off *' resume 'wlopm --on *' \
-            timeout 900 'loginctl suspend' \
-            before-sleep 'gtklock -d' \
-            after-resume 'wlopm --on *' </dev/null >/dev/null 2>&1
-    fi
-    notify-send -r 984 -t 3000 "Focus Mode: NONAKTIF" "Notifikasi & auto-lock kembali normal"
-else
-    notify-send -r 984 -t 2000 "Focus Mode: AKTIF" "DND aktif & swayidle dijeda"
-    sleep 0.2
-    touch "$STATE"
-    makoctl mode -a do-not-disturb >/dev/null 2>&1 || true
-    pkill -x swayidle 2>/dev/null || true
-fi
+my $state = '/tmp/focus-mode.active';
+
+sub swayidle_running {
+    return CORE::system('pgrep', '-u', ($ENV{USER} // 'yusrTix'), '-x', 'swayidle') == 0;
+}
+
+if (-f $state) {
+    unlink $state;
+    {
+        CORE::system('makoctl', 'mode', '-r', 'do-not-disturb');
+    }
+    if (!-f '/tmp/caffeine.active' && !swayidle_running()) {
+        my $pid = CORE::fork();
+        if (defined $pid && $pid == 0) {
+            setsid();
+            CORE::open STDIN, '<', '/dev/null';
+            CORE::open STDOUT, '>', '/dev/null';
+            CORE::open STDERR, '>', '/dev/null';
+            {
+                exec 'swayidle', '-w',
+                    'timeout', '300', 'gtklock -d',
+                    'timeout', '600', 'wlopm --off *', 'resume', 'wlopm --on *',
+                    'timeout', '900', 'loginctl suspend',
+                    'before-sleep', 'gtklock -d',
+                    'after-resume', 'wlopm --on *';
+            }
+            POSIX::_exit(1);
+        }
+    }
+    system('notify-send', '-r', '984', '-t', '3000', 'Focus Mode: NONAKTIF', 'Notifikasi & auto-lock kembali normal');
+} else {
+    system('notify-send', '-r', '984', '-t', '2000', 'Focus Mode: AKTIF', 'DND aktif & swayidle dijeda');
+    usleep(200_000);
+    open my $fh, '>', $state;
+    close $fh;
+    CORE::system('makoctl', 'mode', '-a', 'do-not-disturb');
+    CORE::system('pkill', '-u', ($ENV{USER} // 'yusrTix'), '-x', 'swayidle');
+}

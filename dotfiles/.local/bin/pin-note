@@ -1,4 +1,23 @@
-#!/bin/sh
-txt=$(printf '' | fuzzel --dmenu --prompt="Pin Note ❯ " --width=48 --lines=0)
-[ -z "$txt" ] && exit 0
-notify-send -u critical -t 0 -a "Pinned Note" "Catatan Tersemat" "$txt"
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use autodie;
+
+my $txt = '';
+{
+    my $pid = CORE::open my $out, '-|';
+    exit 0 unless defined $pid;
+    if ($pid == 0) {
+        CORE::open my $in, '|-', 'fuzzel', '--dmenu', '--prompt=Pin Note ❯ ', '--width=48', '--lines=0'
+            or exit 1;
+        CORE::close $in;
+        exit 0;
+    }
+    local $/;
+    $txt = <$out> // '';
+    CORE::close $out;
+    chomp $txt;
+}
+
+exit 0 if $txt eq '';
+system('notify-send', '-u', 'critical', '-t', '0', '-a', 'Pinned Note', 'Catatan Tersemat', $txt);

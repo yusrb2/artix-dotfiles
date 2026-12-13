@@ -1,39 +1,65 @@
-#!/bin/sh
-mode="${1:-toggle}"
-wp=$(wpctl status 2>/dev/null)
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use autodie;
 
-set_direct() {
-    sinks=$(printf '%s\n' "$wp" | awk '/├─ Sinks:/,/├─ Sources:/ {if ($0 ~ /[0-9]+\./) print}')
-    target=$(printf '%s\n' "$sinks" | grep -viE 'Built-in Audio|effect_input\.audiophile_eq' | head -n1)
-    [ -z "$target" ] && target=$(printf '%s\n' "$sinks" | grep -vi 'effect_input\.audiophile_eq' | head -n1)
-    if [ -n "$target" ]; then
-        id=${target%%.*}
-        id=${id##*[!0-9]}
-        name=${target#*. }
-        name=${name%%\[*}
-        name=${name%"${name##*[![:space:]]}"}
-        wpctl set-default "$id"
-        notify-send -r 993 -t 3000 "Mode Audio: Direct" "Sink: $name"
-    fi
+my $mode = $ARGV[0] // 'toggle';
+
+open my $fh, '-|', 'wpctl', 'status';
+local $/;
+my $wp = <$fh> // '';
+close $fh;
+
+sub set_direct {
+    my ($status) = @_;
+    my @sinks;
+    my $in_sinks = 0;
+    for my $line (split /\n/, $status) {
+        if ($line =~ /Sinks:/) {
+            $in_sinks = 1;
+            next;
+        }
+        if ($in_sinks && $line =~ /Sources:/) {
+            last;
+        }
+        if ($in_sinks && $line =~ /(\d+)\.\s+/) {
+            push @sinks, $line;
+        }
+    }
+
+    my ($target) = grep { $_ !~ /Built-in Audio|effect_input\.audiophile_eq/i } @sinks;
+    ($target) = grep { $_ !~ /effect_input\.audiophile_eq/i } @sinks unless defined $target;
+    return unless defined $target;
+
+    if ($target =~ /(\d+)\.\s+(.+)/) {
+        my ($id, $name) = ($1, $2);
+        $name =~ s/\[.*$//;
+        $name =~ s/\s+$//;
+        system('wpctl', 'set-default', $id);
+        system('notify-send', '-r', '993', '-t', '3000', 'Mode Audio: Direct', "Sink: $name");
+    }
 }
 
-set_eq() {
-    line=$(printf '%s\n' "$wp" | grep -m1 'effect_input\.audiophile_eq.*\[Audio/Sink\]')
-    if [ -n "$line" ]; then
-        id=${line%%.*}
-        id=${id##*[!0-9]}
-        wpctl set-default "$id"
-        notify-send -r 993 -t 3000 "Mode Audio: Audiophile EQ" "Harman Target EQ Aktif"
-    fi
+sub set_eq {
+    my ($status) = @_;
+    for my $line (split /\n/, $status) {
+        if ($line =~ /(\d+)\.\s+.*effect_input\.audiophile_eq.*\[Audio\/Sink\]/) {
+            my $id = $1;
+            system('wpctl', 'set-default', $id);
+            system('notify-send', '-r', '993', '-t', '3000', 'Mode Audio: Audiophile EQ', 'Harman Target EQ Aktif');
+            last;
+        }
+    }
 }
 
-case "$mode" in
-    eq) set_eq ;;
-    direct) set_direct ;;
-    *)
-        case "$wp" in
-            *"* "*"effect_input.audiophile_eq"*) set_direct ;;
-            *) set_eq ;;
-        esac
-        ;;
-esac
+if ($mode eq 'eq') {
+    set_eq($wp);
+} elsif ($mode eq 'direct') {
+    set_direct($wp);
+} else {
+    if ($wp =~ /\*\s+\d+\.\s+.*effect_input\.audiophile_eq/) {
+        set_direct($wp);
+    } else {
+        set_eq($wp);
+    }
+}

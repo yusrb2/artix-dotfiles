@@ -1,41 +1,97 @@
-#!/bin/sh
-NOTES_DIR="$HOME/Notes"
-mkdir -p "$NOTES_DIR/runbooks"
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use autodie;
+use File::Find;
+use File::Path qw(make_path);
+use IPC::Open2;
+use POSIX qw(strftime);
 
-if [ "$1" = "search" ]; then
-    if [ -t 0 ] && command -v fzf >/dev/null 2>&1; then
-        if command -v rg >/dev/null 2>&1; then
-            pick=$(rg --line-number --no-heading --color=never . "$NOTES_DIR" 2>/dev/null | fzf --delimiter=: --with-nth=1,2,3)
-        else
-            pick=$(grep -rn . "$NOTES_DIR" 2>/dev/null | fzf)
-        fi
-    else
-        if command -v rg >/dev/null 2>&1; then
-            pick=$(rg --line-number --no-heading --color=never . "$NOTES_DIR" 2>/dev/null | sed "s|^$NOTES_DIR/||" | fuzzel --dmenu --prompt="Cari Catatan ❯ " --width=70 --lines=14)
-        else
-            pick=$(grep -rn . "$NOTES_DIR" 2>/dev/null | sed "s|^$NOTES_DIR/||" | fuzzel --dmenu --prompt="Cari Catatan ❯ " --width=70 --lines=14)
-        fi
-    fi
-    [ -z "$pick" ] && exit 0
-    file=${pick%%:*}
-    rest=${pick#*:}
-    line=${rest%%:*}
-    [ "${file#/}" = "$file" ] && file="$NOTES_DIR/$file"
-    exec footclient --app-id=quicknote -e micro +"${line:-1}" "$file"
-fi
+my $home      = $ENV{HOME} // '/home/yusrTix';
+my $notes_dir = "$home/Notes";
+make_path("$notes_dir/runbooks") unless -d "$notes_dir/runbooks";
 
-today=$(date +'%Y-%m-%d')
-stamp=$(date +'%H:%M')
-note_file="$NOTES_DIR/${today}.md"
+sub has_bin {
+    my ($name) = @_;
+    for my $d (split /:/, ($ENV{PATH} // '')) {
+        return 1 if -x "$d/$name";
+    }
+    return 0;
+}
 
-if [ ! -f "$note_file" ]; then
-    printf '# Catatan Harian %s\n\n## %s\n\n' "$today" "$stamp" > "$note_file"
-else
-    last_line=$(awk 'NF{l=$0} END{print l}' "$note_file")
-    case "$last_line" in
-        "## "*) ;;
-        *) printf '\n## %s\n\n' "$stamp" >> "$note_file" ;;
-    esac
-fi
+sub pick_from_list {
+    my ($input, @cmd) = @_;
+    my ($out_fh, $in_fh);
+    my $pid = eval { open2($out_fh, $in_fh, @cmd) };
+    return '' unless $pid;
+    print {$in_fh} $input;
+    CORE::close $in_fh;
+    local $/;
+    my $sel = <$out_fh> // '';
+    CORE::close $out_fh;
+    waitpid($pid, 0);
+    chomp $sel;
+    return $sel;
+}
 
-exec footclient --app-id=quicknote -e micro "$note_file"
+if (($ARGV[0] // '') eq 'search') {
+    my $has_rg = has_bin('rg');
+    my $matches = '';
+    if ($has_rg) {
+        if (CORE::open my $fh, '-|', 'rg', '--line-number', '--no-heading', '--color=never', '.', $notes_dir) {
+            local $/;
+            $matches = <$fh> // '';
+            CORE::close $fh;
+        }
+    } else {
+        find(sub {
+            return unless -f $_;
+            my $p = $File::Find::name;
+            CORE::open my $fh, '<', $p or return;
+            while (my $line = <$fh>) {
+                $matches .= "$p:$.:$line";
+            }
+            CORE::close $fh;
+        }, $notes_dir);
+    }
+
+    my $pick = '';
+    if (-t STDIN && has_bin('fzf')) {
+        $pick = pick_from_list($matches, 'fzf', '--delimiter=:', '--with-nth=1,2,3');
+    } else {
+        my $rel = join("\n", map { my $s = $_; $s =~ s{^\Q$notes_dir/\E}{}; $s } split /\n/, $matches);
+        $rel .= "\n" if $rel ne '';
+        $pick = pick_from_list($rel, 'fuzzel', '--dmenu', '--prompt=Cari Catatan ❯ ', '--width=70', '--lines=14');
+    }
+    exit 0 if $pick eq '';
+
+    my ($file, $line) = split /:/, $pick, 3;
+    $line = '1' unless defined $line && $line =~ /^\d+$/;
+    $file = "$notes_dir/$file" unless $file =~ m{^/};
+    CORE::exec 'footclient', '--app-id=quicknote', '-e', 'micro', "+$line", $file;
+}
+
+my $today     = strftime('%Y-%m-%d', localtime);
+my $stamp     = strftime('%H:%M', localtime);
+my $note_file = "$notes_dir/${today}.md";
+
+if (!-f $note_file) {
+    open my $fh, '>', $note_file;
+    print {$fh} "# Catatan Harian $today\n\n## $stamp\n\n";
+    close $fh;
+} else {
+    my $last_line = '';
+    open my $fh, '<', $note_file;
+    while (<$fh>) {
+        chomp;
+        $last_line = $_ if /\S/;
+    }
+    close $fh;
+    if ($last_line !~ /^## /) {
+        open my $afh, '>>', $note_file;
+        print {$afh} "\n## $stamp\n\n";
+        close $afh;
+    }
+}
+
+CORE::exec 'footclient', '--app-id=quicknote', '-e', 'micro', $note_file;

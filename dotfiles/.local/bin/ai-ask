@@ -1,63 +1,246 @@
-#!/usr/bin/env bash
-export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
-export LANG="${LANG:-C.UTF-8}"
-export AI_PROVIDER="kilocode"
-export AI_ROTATE_PROVIDERS="kilocode,powerbrain,pollinations,isou"
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use autodie;
+use IPC::Open2;
 
-sys_ctx="Jawab sangat ringkas, padat, tanpa markdown berlebih, langsung ke solusi (konteks: Artix Linux dinit/labwc, Windows Pro/Dynamics AX 2012, IT Support)."
+my $home = $ENV{HOME} // '/home/yusrTix';
+$ENV{PATH} = "$home/.local/bin:/usr/local/bin:/usr/bin:/bin:" . ($ENV{PATH} // '');
+$ENV{LANG} ||= 'C.UTF-8';
+my $provider = $ENV{AI_PROVIDER} // 'kilocode';
+my $rotate   = $ENV{AI_ROTATE_PROVIDERS} // 'kilocode,powerbrain,pollinations,isou';
+$ENV{AI_PROVIDER}         = $provider;
+$ENV{AI_ROTATE_PROVIDERS} = $rotate;
 
-show_hud() {
-  local title="$1"
-  local body="$2"
-  printf '%s' "$body" | wl-copy
-  makoctl dismiss -a >/dev/null 2>&1
-  notify-send -a "ai-hud" -t 15000 "$title (Tersalin ke Clipboard)" "$body"
+my $sys_ctx = 'Jawab sangat ringkas, padat, tanpa markdown berlebih, langsung ke solusi (konteks: Artix Linux dinit/labwc, Windows Pro/Dynamics AX 2012, IT Support).';
+
+sub has_bin {
+    my ($name) = @_;
+    for my $d (split /:/, ($ENV{PATH} // '')) {
+        return 1 if -x "$d/$name";
+    }
+    return 0;
 }
 
-if [ ! -t 0 ]; then
-  input=$(cat)
-  [ -z "$input" ] && exit 0
-  tgpt -q --preprompt "$sys_ctx Analisis dan berikan solusi singkat:" "$input"
-  exit 0
-fi
+sub notify_err {
+    my ($msg) = @_;
+    if (CORE::system('notify-send', '-u', 'critical', '-a', 'ai-hud', '-r', '981', '-t', '5000', 'AI Error', $msg) != 0) {
+        print STDERR "AI Error: $msg\n";
+    }
+}
 
-case "$1" in
-  --chat)
-    exec "$HOME/.local/bin/toggle-run" win tui-app footclient --app-id=tui-app -e tgpt -i
-    ;;
-  --clip)
-    clip=$(wl-paste 2>/dev/null)
-    [ -z "$clip" ] && exit 0
-    notify-send -a "ai-hud" -t 3000 "AI Menganalisis Clipboard..." "Mohon tunggu..."
-    ans=$(tgpt -q --preprompt "$sys_ctx Analisis teks/error berikut:" "$clip")
-    [ -n "$ans" ] && show_hud "Hasil Analisis Clipboard" "$ans"
-    ;;
-  --fuzzel-view)
-    q=$("$HOME/.local/bin/toggle-run" menu fuzzel --dmenu --prompt="AI> " --width=60 --lines=0)
-    [ -z "$q" ] && exit 0
-    ans=$(tgpt -q --preprompt "$sys_ctx" "$q")
-    [ -z "$ans" ] && exit 0
-    printf '%s' "$ans" | wl-copy
-    printf '%s\n' "$ans" | fold -s -w 76 | fuzzel --dmenu --prompt="Hasil (Enter=Copy) > " --width=80 --lines=15 >/dev/null
-    ;;
-  --ask|"")
-    q=$("$HOME/.local/bin/toggle-run" menu fuzzel --dmenu --prompt="AI> " --width=60 --lines=0)
-    [ -z "$q" ] && exit 0
-    if [[ "$q" == !* ]]; then
-      cmd=$(tgpt -s -q "${q#!}")
-      printf '%s' "$cmd" | wl-copy
-      notify-send -a "ai-hud" -t 8000 "AI Command Disalin" "$cmd"
-      exit 0
-    fi
-    notify-send -a "ai-hud" -t 3000 "AI Berpikir..." "$q"
-    if [[ "$q" == \?* ]]; then
-      ans=$(tgpt --provider isou -q --preprompt "$sys_ctx" "${q#\?}")
-    else
-      ans=$(tgpt -q --preprompt "$sys_ctx" "$q")
-    fi
-    [ -n "$ans" ] && show_hud "AI Jawaban" "$ans"
-    ;;
-  *)
-    tgpt -q --preprompt "$sys_ctx" "$*"
-    ;;
-esac
+sub wl_copy_text {
+    my ($txt) = @_;
+    if (CORE::open my $wfh, '|-', 'wl-copy') {
+        print {$wfh} $txt;
+        CORE::close $wfh;
+    }
+}
+
+sub show_hud {
+    my ($title, $body) = @_;
+    wl_copy_text($body);
+    CORE::system('makoctl', 'dismiss', '-a');
+    CORE::system('notify-send', '-a', 'ai-hud', '-r', '981', '-t', '15000', "$title (Tersalin ke Clipboard)", $body);
+}
+
+sub run_tgpt {
+    my (@args) = @_;
+    if (!has_bin('tgpt')) {
+        notify_err('Binary tgpt tidak ditemukan di PATH.');
+        return (undef, 1);
+    }
+    my $pid = CORE::open my $fh, '-|';
+    return (undef, 1) unless defined $pid;
+    if ($pid == 0) {
+        CORE::open STDIN, '<', '/dev/null';
+        CORE::open STDERR, '>', '/dev/null';
+        { exec 'timeout', '25', 'tgpt', '--provider', $ENV{AI_PROVIDER}, '--rotate', $ENV{AI_ROTATE_PROVIDERS}, @args; }
+        exit 127;
+    }
+    local $/;
+    my $out = <$fh> // '';
+    CORE::close $fh;
+    my $rc = $? >> 8;
+    $out =~ s/\r//g;
+    return ($out, $rc);
+}
+
+sub fuzzel_prompt {
+    my ($prompt, $width, $lines, $input) = @_;
+    my ($out_fh, $in_fh);
+    my $pid = eval {
+        open2($out_fh, $in_fh, "$home/.local/bin/toggle-run", 'menu', 'fuzzel', '--dmenu', "--prompt=$prompt", "--width=$width", "--lines=$lines");
+    };
+    return '' unless $pid;
+    print {$in_fh} ($input // '');
+    CORE::close $in_fh;
+    local $/;
+    my $res = <$out_fh> // '';
+    CORE::close $out_fh;
+    waitpid($pid, 0);
+    chomp $res;
+    return $res;
+}
+
+sub fuzzel_view_raw {
+    my ($input, $prompt, $width, $lines) = @_;
+    my ($out_fh, $in_fh);
+    my $pid = eval { open2($out_fh, $in_fh, 'fuzzel', '--dmenu', "--prompt=$prompt", "--width=$width", "--lines=$lines") };
+    return unless $pid;
+    print {$in_fh} $input;
+    CORE::close $in_fh;
+    local $/;
+    <$out_fh>;
+    CORE::close $out_fh;
+    waitpid($pid, 0);
+}
+
+sub wrap_lines {
+    my ($text, $width) = @_;
+    my @out;
+    for my $para (split /\n/, $text) {
+        if ($para eq '') {
+            push @out, '';
+            next;
+        }
+        my $line = '';
+        for my $w (split /\s+/, $para) {
+            if ($line eq '') {
+                $line = $w;
+            } elsif (length($line) + 1 + length($w) <= $width) {
+                $line .= " $w";
+            } else {
+                push @out, $line;
+                $line = $w;
+            }
+        }
+        push @out, $line if $line ne '';
+    }
+    return join("\n", @out) . "\n";
+}
+
+sub usage {
+    print <<'EOF';
+Usage: ai-ask [OPTION | PROMPT]
+  --ask            Tanya AI via Fuzzel -> hasil ke HUD notifikasi (default)
+  --fuzzel-view    Tanya AI via Fuzzel -> tampilkan hasil di Fuzzel + copy
+  --clip           Analisis isi clipboard saat ini
+  --cmd [DESKRIPSI] Generate perintah shell saja & salin ke clipboard
+  --chat           Buka chat interaktif tgpt di footclient
+  --pipe           Baca input dari stdin pipe
+  -h, --help       Tampilkan bantuan
+EOF
+}
+
+if (@ARGV == 0 && -p STDIN) {
+    local $/;
+    my $input = <STDIN> // '';
+    exit 0 if $input eq '';
+    my ($ans, $rc) = run_tgpt('-q', '--preprompt', "$sys_ctx Analisis dan berikan solusi singkat:", $input);
+    exit 1 unless defined $ans && $rc == 0;
+    print $ans;
+    exit 0;
+}
+
+my $arg = $ARGV[0] // '';
+
+if ($arg eq '-h' || $arg eq '--help') {
+    usage();
+    exit 0;
+} elsif ($arg eq '--pipe') {
+    local $/;
+    my $input = <STDIN> // '';
+    exit 0 if $input eq '';
+    my ($ans, $rc) = run_tgpt('-q', '--preprompt', "$sys_ctx Analisis dan berikan solusi singkat:", $input);
+    exit 1 unless defined $ans && $rc == 0;
+    print $ans;
+} elsif ($arg eq '--chat') {
+    my $tr = "$home/.local/bin/toggle-run";
+    CORE::exec { $tr } $tr, 'win', 'tui-app', 'footclient', '--app-id=tui-app', "--title=AI Chat ($provider)",
+        '-e', 'tgpt', '--provider', $provider, '--rotate', $rotate, '-i';
+} elsif ($arg eq '--clip') {
+    my $clip = '';
+    {
+        if (CORE::open my $pfh, '-|', 'wl-paste', '-n') {
+            local $/;
+            $clip = <$pfh> // '';
+            CORE::close $pfh;
+        }
+    }
+    if ($clip !~ /\S/) {
+        notify_err('Clipboard kosong.');
+        exit 0;
+    }
+    system('notify-send', '-a', 'ai-hud', '-r', '981', '-t', '4000', 'AI Menganalisis Clipboard...', "Provider: $provider");
+    my ($ans, $rc) = run_tgpt('-q', '--preprompt', "$sys_ctx Analisis teks/error berikut:", $clip);
+    if (!defined $ans || $rc != 0 || $ans !~ /\S/) {
+        notify_err('Gagal mendapat respons AI (timeout atau provider sibuk).');
+        exit 1;
+    }
+    show_hud('Hasil Analisis Clipboard', $ans);
+} elsif ($arg eq '--fuzzel-view') {
+    my $q = fuzzel_prompt('AI> ', 64, 0, '');
+    exit 0 if $q !~ /\S/;
+    system('notify-send', '-a', 'ai-hud', '-r', '981', '-t', '4000', 'AI Berpikir...', $q);
+    my ($ans, $rc) = run_tgpt('-q', '--preprompt', $sys_ctx, $q);
+    if (!defined $ans || $rc != 0 || $ans !~ /\S/) {
+        notify_err("Gagal mendapat respons AI untuk: $q");
+        exit 1;
+    }
+    wl_copy_text($ans);
+    CORE::system('makoctl', 'dismiss', '-a');
+    fuzzel_view_raw(wrap_lines($ans, 76), 'Hasil (Enter=Copy) > ', 80, 16);
+} elsif ($arg eq '--cmd') {
+    shift @ARGV;
+    my $q = join(' ', @ARGV);
+    if ($q !~ /\S/) {
+        $q = fuzzel_prompt('AI Shell Cmd> ', 64, 0, '');
+    }
+    exit 0 if $q !~ /\S/;
+    system('notify-send', '-a', 'ai-hud', '-r', '981', '-t', '4000', 'AI Membuat Perintah...', $q);
+    my ($raw, $rc) = run_tgpt('-s', '-q', $q);
+    if (!defined $raw || $rc != 0 || $raw !~ /\S/) {
+        notify_err('Gagal membuat perintah shell.');
+        exit 1;
+    }
+    my $cmd = '';
+    for my $line (split /\n/, $raw) {
+        next if $line =~ /^```/;
+        $line =~ s/^\s+|\s+$//g;
+        if ($line ne '') {
+            $cmd = $line;
+            last;
+        }
+    }
+    if ($cmd eq '') {
+        notify_err('Respons perintah kosong.');
+        exit 1;
+    }
+    wl_copy_text($cmd);
+    system('notify-send', '-a', 'ai-hud', '-r', '981', '-t', '8000', 'AI Command Disalin', $cmd);
+} elsif ($arg eq '--ask' || $arg eq '') {
+    my $q = fuzzel_prompt('AI> ', 64, 0, '');
+    exit 0 if $q !~ /\S/;
+    if ($q =~ /^!(.+)/) {
+        CORE::exec { $0 } $0, '--cmd', $1;
+    }
+    system('notify-send', '-a', 'ai-hud', '-r', '981', '-t', '4000', 'AI Berpikir...', $q);
+    my ($ans, $rc);
+    if ($q =~ /^\?(.+)/) {
+        local $ENV{AI_PROVIDER} = 'isou';
+        ($ans, $rc) = run_tgpt('-q', '--preprompt', $sys_ctx, $1);
+    } else {
+        ($ans, $rc) = run_tgpt('-q', '--preprompt', $sys_ctx, $q);
+    }
+    if (!defined $ans || $rc != 0 || $ans !~ /\S/) {
+        notify_err('Gagal mendapat respons AI.');
+        exit 1;
+    }
+    show_hud('AI Jawaban', $ans);
+} else {
+    my $prompt = join(' ', @ARGV);
+    my ($ans, $rc) = run_tgpt('-q', '--preprompt', $sys_ctx, $prompt);
+    exit 1 unless defined $ans && $rc == 0;
+    print $ans;
+}

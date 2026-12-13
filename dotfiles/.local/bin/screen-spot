@@ -1,14 +1,52 @@
-#!/bin/sh
-DIR="$HOME/Pictures/Screenshots"
-mkdir -p "$DIR"
-FILE="$DIR/spot_$(date +'%Y%m%d_%H%M%S').png"
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use autodie;
+use File::Path qw(make_path);
+use POSIX qw(strftime);
 
-if command -v satty >/dev/null 2>&1; then
-    exec sh -c 'grim - | satty --fullscreen --filename - --output-filename "$1" --copy-command wl-copy --early-exit' _ "$FILE"
-elif command -v imv >/dev/null 2>&1; then
-    exec sh -c 'grim - | imv -f -'
-else
-    tmp="/tmp/screen-spot.png"
-    grim "$tmp" && wl-copy < "$tmp"
-    exec mpv --fs --image-display-duration=inf --force-window=yes --no-osc "$tmp"
-fi
+my $home = $ENV{HOME} // '/home/yusrTix';
+my $dir  = "$home/Pictures/Screenshots";
+make_path($dir) unless -d $dir;
+my $file = "$dir/spot_" . strftime('%Y%m%d_%H%M%S', localtime) . '.png';
+
+sub has_bin {
+    my ($name) = @_;
+    for my $d (split /:/, ($ENV{PATH} // '')) {
+        return 1 if -x "$d/$name";
+    }
+    return 0;
+}
+
+sub grim_to_pipe {
+    my (@cmd) = @_;
+    CORE::open my $gfh, '-|', 'grim', '-' or exit 1;
+    binmode $gfh, ':raw';
+    local $/;
+    my $png = <$gfh> // '';
+    CORE::close $gfh;
+    CORE::open my $ofh, '|-', @cmd or exit 1;
+    binmode $ofh, ':raw';
+    print {$ofh} $png;
+    CORE::close $ofh;
+}
+
+if (has_bin('satty')) {
+    grim_to_pipe('satty', '--fullscreen', '--filename', '-', '--output-filename', $file, '--copy-command', 'wl-copy', '--early-exit');
+} elsif (has_bin('imv')) {
+    grim_to_pipe('imv', '-f', '-');
+} else {
+    my $tmp = '/tmp/screen-spot.png';
+    if (system('grim', $tmp) == 0) {
+        open my $rfh, '<:raw', $tmp;
+        local $/;
+        my $png = <$rfh> // '';
+        close $rfh;
+        if (CORE::open my $wfh, '|-', 'wl-copy') {
+            binmode $wfh, ':raw';
+            print {$wfh} $png;
+            CORE::close $wfh;
+        }
+    }
+    CORE::exec 'mpv', '--fs', '--image-display-duration=inf', '--force-window=yes', '--no-osc', $tmp;
+}

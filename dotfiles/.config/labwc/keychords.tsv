@@ -52,6 +52,7 @@ csf	Capture	Screenshot Fullscreen	/home/yusrTix/.local/bin/snap-shot full
 csd	Capture	Screenshot Delay 3 Detik	/home/yusrTix/.local/bin/snap-shot delay
 csp	Capture	Screen Spot (Freeze / Annotate)	/home/yusrTix/.local/bin/screen-spot
 ccp	Clip	Pilih Riwayat Clipboard (cliphist)	/home/yusrTix/.local/bin/clip-pick
+ccd	Clip	Hapus 1 Item Clipboard	/home/yusrTix/.local/bin/clip-pick --delete
 ccw	Clip	Hapus Semua Riwayat Clipboard	/home/yusrTix/.local/bin/clip-pick --wipe
 co	Capture	OCR Snap (Area -> Teks)	/home/yusrTix/.local/bin/ocr-snap
 ck	Capture	Color Picker (Hex -> Clipboard)	/home/yusrTix/.local/bin/color-pick
@@ -77,6 +78,7 @@ ne	Notes	Text Expander (Template IT)	/home/yusrTix/.local/bin/text-expand
 aaf	AI	AI Ask (Fuzzel Quick View)	/home/yusrTix/.local/bin/ai-ask --fuzzel-view
 aac	AI	AI Ask (Chat Interaktif)	/home/yusrTix/.local/bin/ai-ask --chat
 aap	AI	AI Ask (Analisis Clipboard)	/home/yusrTix/.local/bin/ai-ask --clip
+aas	AI	AI Generate Shell Command	/home/yusrTix/.local/bin/ai-ask --cmd
 ad	AI	AI System Doctor	/home/yusrTix/.local/bin/ai-doctor
 as	AI	Smart Action (Clipboard)	/home/yusrTix/.local/bin/smart-act
 al	AI	Quick Lookup	/home/yusrTix/.local/bin/quick-lookup

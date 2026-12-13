@@ -1,11 +1,62 @@
-#!/bin/sh
-if [ "${1:-}" = "--wipe" ]; then
-    cliphist wipe
-    notify-send -r 986 -t 2500 "Clipboard Dibersihkan" "Riwayat cliphist telah dikosongkan"
-    exit 0
-fi
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use autodie;
+use IPC::Open2;
 
-sel=$(cliphist list | fuzzel --dmenu --prompt="Clipboard ❯ " --width=60 --lines=12)
-[ -z "$sel" ] && exit 0
+my $arg = $ARGV[0] // '';
 
-printf '%s\n' "$sel" | cliphist decode | wl-copy
+sub run_pipe_io {
+    my ($input, @cmd) = @_;
+    my ($out_fh, $in_fh);
+    my $pid = eval { open2($out_fh, $in_fh, @cmd) };
+    return '' unless $pid;
+    binmode $in_fh, ':raw';
+    binmode $out_fh, ':raw';
+    print {$in_fh} $input if defined $input;
+    CORE::close $in_fh;
+    local $/;
+    my $res = <$out_fh> // '';
+    CORE::close $out_fh;
+    waitpid($pid, 0);
+    return $res;
+}
+
+sub run_pipe_write {
+    my ($data, @cmd) = @_;
+    CORE::open my $fh, '|-', @cmd or return 0;
+    binmode $fh, ':raw';
+    print {$fh} $data;
+    return CORE::close $fh;
+}
+
+sub cliphist_list {
+    CORE::open my $fh, '-|', 'cliphist', 'list' or return '';
+    binmode $fh, ':raw';
+    local $/;
+    my $out = <$fh> // '';
+    CORE::close $fh;
+    return $out;
+}
+
+if ($arg eq '--wipe') {
+    system('cliphist', 'wipe');
+    system('notify-send', '-r', '986', '-t', '2500', 'Clipboard Dibersihkan', 'Riwayat cliphist telah dikosongkan');
+    exit 0;
+} elsif ($arg eq '--delete') {
+    my $list = cliphist_list();
+    my $sel = run_pipe_io($list, 'fuzzel', '--dmenu', '--prompt=Hapus Clipboard ❯ ', '--width=60', '--lines=12');
+    chomp $sel;
+    exit 0 if $sel eq '';
+    run_pipe_write("$sel\n", 'cliphist', 'delete');
+    system('notify-send', '-r', '986', '-t', '2500', 'Clipboard', '1 item dihapus dari riwayat');
+    exit 0;
+}
+
+my $list = cliphist_list();
+my $sel = run_pipe_io($list, 'fuzzel', '--dmenu', '--prompt=Clipboard ❯ ', '--width=60', '--lines=12');
+chomp $sel;
+exit 0 if $sel eq '';
+
+my $decoded = run_pipe_io("$sel\n", 'cliphist', 'decode');
+run_pipe_write($decoded, 'wl-copy');

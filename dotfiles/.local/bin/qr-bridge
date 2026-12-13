@@ -1,34 +1,91 @@
-#!/bin/sh
-if [ "$1" = "--scan" ]; then
-    if ! command -v zbarimg >/dev/null 2>&1; then
-        notify-send -u normal -r 979 -t 4000 "QR Scan" "Pasang zbar: sudo pacman -S zbar"
-        exit 1
-    fi
-    geom=$(slurp 2>/dev/null)
-    [ -z "$geom" ] && exit 0
-    res=$(grim -g "$geom" - | zbarimg --raw -q - 2>/dev/null | sed 's/[[:space:]]*$//')
-    if [ -n "$res" ]; then
-        printf '%s' "$res" | wl-copy
-        notify-send -r 979 -t 4500 "QR Terbaca (Disalin)" "$res"
-    else
-        notify-send -r 979 -t 2500 "QR Scan" "Tidak ada QR terdeteksi"
-    fi
-    exit 0
-fi
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use autodie;
+use IPC::Open2;
 
-clip=$(wl-paste -n 2>/dev/null)
-if [ -z "$clip" ]; then
-    notify-send -r 979 -t 2500 "QR Bridge" "Clipboard kosong."
-    exit 0
-fi
+sub has_bin {
+    my ($name) = @_;
+    for my $d (split /:/, ($ENV{PATH} // '')) {
+        return 1 if -x "$d/$name";
+    }
+    return 0;
+}
 
-if ! command -v qrencode >/dev/null 2>&1; then
-    notify-send -u normal -r 979 -t 4000 "QR Bridge" "Pasang qrencode: sudo pacman -S qrencode"
-    exit 1
-fi
+if (($ARGV[0] // '') eq '--scan') {
+    if (!has_bin('zbarimg')) {
+        system('notify-send', '-u', 'normal', '-r', '979', '-t', '4000', 'QR Scan', 'Pasang zbar: sudo pacman -S zbar');
+        exit 1;
+    }
+    my $geom = '';
+    {
+        if (CORE::open my $sfh, '-|', 'slurp') {
+            local $/;
+            $geom = <$sfh> // '';
+            CORE::close $sfh;
+        }
+    }
+    chomp $geom;
+    exit 0 if $geom eq '';
 
-exec footclient --app-id=tui-qr --title="QR Bridge" -e sh -c '
-    qrencode -t ANSIUTF8 "$1"
-    printf "\n%s\n\nTekan Enter atau Super+q untuk menutup..." "$1"
-    read -r _
-' _ "$clip"
+    my $png = '';
+    {
+        if (CORE::open my $gfh, '-|', 'grim', '-g', $geom, '-') {
+            binmode $gfh, ':raw';
+            local $/;
+            $png = <$gfh> // '';
+            CORE::close $gfh;
+        }
+    }
+    exit 0 if $png eq '';
+
+    my $res = '';
+    {
+        my ($out_fh, $in_fh);
+        my $pid = eval { open2($out_fh, $in_fh, 'zbarimg', '--raw', '-q', '-') };
+        if ($pid) {
+            binmode $in_fh, ':raw';
+            print {$in_fh} $png;
+            CORE::close $in_fh;
+            local $/;
+            $res = <$out_fh> // '';
+            CORE::close $out_fh;
+            waitpid($pid, 0);
+        }
+    }
+    $res =~ s/\s+$//;
+
+    if ($res ne '') {
+        if (CORE::open my $wfh, '|-', 'wl-copy') {
+            print {$wfh} $res;
+            CORE::close $wfh;
+        }
+        CORE::system('notify-send', '-r', '979', '-t', '4500', 'QR Terbaca (Disalin)', $res);
+    } else {
+        system('notify-send', '-r', '979', '-t', '2500', 'QR Scan', 'Tidak ada QR terdeteksi');
+    }
+    exit 0;
+}
+
+my $clip = '';
+{
+    if (CORE::open my $pfh, '-|', 'wl-paste', '-n') {
+        local $/;
+        $clip = <$pfh> // '';
+        CORE::close $pfh;
+    }
+}
+
+if ($clip eq '') {
+    system('notify-send', '-r', '979', '-t', '2500', 'QR Bridge', 'Clipboard kosong.');
+    exit 0;
+}
+
+if (!has_bin('qrencode')) {
+    system('notify-send', '-u', 'normal', '-r', '979', '-t', '4000', 'QR Bridge', 'Pasang qrencode: sudo pacman -S qrencode');
+    exit 1;
+}
+
+CORE::exec 'footclient', '--app-id=tui-qr', '--title=QR Bridge', '-e', 'sh', '-c',
+    'qrencode -t ANSIUTF8 "$1"; printf "\n%s\n\nTekan Enter atau Super+q untuk menutup..." "$1"; read -r _',
+    '_', $clip;

@@ -58,6 +58,7 @@ linux-firmware
 mako
 micro
 mpv
+ncdu
 networkmanager
 network-manager-applet
 networkmanager-dinit

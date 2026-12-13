@@ -1,30 +1,48 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use autodie;
+use File::Basename qw(dirname);
+use File::Copy qw(copy);
+use File::Path qw(make_path);
 
-SRC="/home/yusrTix/.config/_sys_setup"
+my $src = '/home/yusrTix/.config/_sys_setup';
 
-rm -f /etc/udev/rules.d/99-power-profile.rules /etc/udev/rules.d/99-usb-serial.rules \
-      /etc/NetworkManager/dispatcher.d/99-office-net /usr/local/bin/usb-serial-notify
+for my $old (qw(
+    /etc/udev/rules.d/99-power-profile.rules
+    /etc/udev/rules.d/99-usb-serial.rules
+    /etc/NetworkManager/dispatcher.d/99-office-net
+    /usr/local/bin/usb-serial-notify
+)) {
+    CORE::unlink($old) if -e $old || -l $old;
+}
 
-install -Dm644 "$SRC/99-auto-power.rules" /etc/udev/rules.d/99-auto-power.rules
-install -Dm644 "$SRC/99-auto-bt-audio.rules" /etc/udev/rules.d/99-auto-bt-audio.rules
-install -Dm644 "$SRC/99-auto-usb.rules" /etc/udev/rules.d/99-auto-usb.rules
+sub install_file {
+    my ($from, $to, $mode) = @_;
+    make_path(dirname($to)) unless -d dirname($to);
+    copy($from, $to);
+    chmod($mode, $to);
+}
 
-install -Dm755 "$SRC/power-event-handler" /usr/local/bin/power-event-handler
-install -Dm755 "$SRC/bt-audio-handler" /usr/local/bin/bt-audio-handler
-install -Dm755 "$SRC/usb-event-handler" /usr/local/bin/usb-event-handler
-install -Dm755 "$SRC/99-net-auto" /etc/NetworkManager/dispatcher.d/99-net-auto
-install -Dm755 "$SRC/auto-maint" /usr/local/bin/auto-maint
+install_file("$src/99-auto-power.rules",    '/etc/udev/rules.d/99-auto-power.rules',          0644);
+install_file("$src/99-auto-bt-audio.rules", '/etc/udev/rules.d/99-auto-bt-audio.rules',       0644);
+install_file("$src/99-auto-usb.rules",      '/etc/udev/rules.d/99-auto-usb.rules',            0644);
 
-mkdir -p /etc/sysctl.d /etc/cron.weekly
-cat <<'EOF' > /etc/sysctl.d/99-workstation.conf
-kernel.dmesg_restrict = 0
-vm.swappiness = 10
-EOF
-sysctl --system >/dev/null 2>&1 || true
+install_file("$src/power-event-handler",    '/usr/local/bin/power-event-handler',             0755);
+install_file("$src/bt-audio-handler",       '/usr/local/bin/bt-audio-handler',                0755);
+install_file("$src/usb-event-handler",      '/usr/local/bin/usb-event-handler',               0755);
+install_file("$src/99-net-auto",            '/etc/NetworkManager/dispatcher.d/99-net-auto',   0755);
+install_file("$src/auto-maint",             '/usr/local/bin/auto-maint',                      0755);
 
-ln -sf /usr/local/bin/auto-maint /etc/cron.weekly/auto-maint
+make_path('/etc/sysctl.d', '/etc/cron.weekly');
+open my $sfh, '>', '/etc/sysctl.d/99-workstation.conf';
+print {$sfh} "kernel.dmesg_restrict = 0\nvm.swappiness = 10\n";
+close $sfh;
 
-udevadm control --reload-rules
-udevadm trigger --subsystem-match=power_supply
-echo "Full event-driven tuning installed: udev (power/bt/usb), NetworkManager (99-net-auto), sysctl, cron.weekly."
+CORE::system('sysctl', '--system');
+CORE::unlink('/etc/cron.weekly/auto-maint') if -l '/etc/cron.weekly/auto-maint' || -e '/etc/cron.weekly/auto-maint';
+symlink('/usr/local/bin/auto-maint', '/etc/cron.weekly/auto-maint');
+
+system('udevadm', 'control', '--reload-rules');
+system('udevadm', 'trigger', '--subsystem-match=power_supply');
+print "Full event-driven tuning installed: udev (power/bt/usb), NetworkManager (99-net-auto), sysctl, cron.weekly.\n";

@@ -1,32 +1,76 @@
-#!/bin/sh
-clip=$(wl-paste -n 2>/dev/null | tr '\n' ' ' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-[ "${#clip}" -gt 80 ] && clip=""
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use autodie;
+use IPC::Open2;
 
-q=$(printf '%s' "$clip" | fuzzel --dmenu --prompt="Translate / Calc ❯ " --width=54 --lines=1)
-[ -z "$q" ] && exit 0
+sub has_bin {
+    my ($name) = @_;
+    for my $d (split /:/, ($ENV{PATH} // '')) {
+        return 1 if -x "$d/$name";
+    }
+    return 0;
+}
 
-out=""
-if command -v qalc >/dev/null 2>&1; then
-    qres=$(qalc -t "$q" 2>/dev/null)
-    [ -n "$qres" ] && [ "$qres" != "$q" ] && out="[qalc] $qres"
-fi
+sub run_capture {
+    my (@cmd) = @_;
+    CORE::open my $fh, '-|', @cmd or return '';
+    local $/;
+    my $out = <$fh> // '';
+    CORE::close $fh;
+    chomp $out;
+    return $out;
+}
 
-if command -v trans >/dev/null 2>&1; then
-    tres_id=$(trans -brief :id "$q" 2>/dev/null)
-    tres_en=$(trans -brief :en "$q" 2>/dev/null)
-    [ -n "$tres_id" ] && out="${out:+$out
-}[ID] $tres_id"
-    [ -n "$tres_en" ] && [ "$tres_en" != "$tres_id" ] && out="${out:+$out
-}[EN] $tres_en"
-elif [ -z "$out" ]; then
-    out="Pasang translate-shell: sudo pacman -S translate-shell"
-fi
+sub fuzzel_pick {
+    my ($input, $prompt, $width, $lines) = @_;
+    my ($out_fh, $in_fh);
+    my $pid = eval { open2($out_fh, $in_fh, 'fuzzel', '--dmenu', "--prompt=$prompt", "--width=$width", "--lines=$lines") };
+    return '' unless $pid;
+    print {$in_fh} $input;
+    CORE::close $in_fh;
+    local $/;
+    my $sel = <$out_fh> // '';
+    CORE::close $out_fh;
+    waitpid($pid, 0);
+    chomp $sel;
+    return $sel;
+}
 
-[ -z "$out" ] && exit 0
-lines=$(printf '%s\n' "$out" | wc -l)
-sel=$(printf '%s\n' "$out" | fuzzel --dmenu --prompt="Hasil (Enter = Copy) ❯ " --width=64 --lines="$lines")
-[ -z "$sel" ] && exit 0
+my $clip = run_capture('wl-paste', '-n');
+$clip =~ tr/\n/ /;
+$clip =~ s/^\s+|\s+$//g;
+$clip = '' if length($clip) > 80;
 
-val=${sel#*] }
-printf '%s' "$val" | wl-copy
-notify-send -r 985 -t 3000 "Disalin" "$val"
+my $q = fuzzel_pick($clip, 'Translate / Calc ❯ ', 54, 1);
+exit 0 if $q eq '';
+
+my @out;
+if (has_bin('qalc')) {
+    my $qres = run_capture('qalc', '-t', $q);
+    push @out, "[qalc] $qres" if $qres ne '' && $qres ne $q;
+}
+
+if (has_bin('trans')) {
+    my $tres_id = run_capture('trans', '-brief', ':id', $q);
+    my $tres_en = run_capture('trans', '-brief', ':en', $q);
+    push @out, "[ID] $tres_id" if $tres_id ne '';
+    push @out, "[EN] $tres_en" if $tres_en ne '' && $tres_en ne $tres_id;
+} elsif (!@out) {
+    push @out, 'Pasang translate-shell: sudo pacman -S translate-shell';
+}
+
+exit 0 unless @out;
+my $sel = fuzzel_pick(join("\n", @out) . "\n", 'Hasil (Enter = Copy) ❯ ', 64, scalar(@out));
+exit 0 if $sel eq '';
+
+my $val = $sel;
+$val =~ s/^[^\]]*\] //;
+
+{
+    if (CORE::open my $wfh, '|-', 'wl-copy') {
+        print {$wfh} $val;
+        CORE::close $wfh;
+    }
+}
+system('notify-send', '-r', '985', '-t', '3000', 'Disalin', $val);

@@ -1,116 +1,164 @@
-#!/bin/sh
-mode="${1:-all}"
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use autodie;
+use POSIX qw(strftime);
 
-get_net() {
-    route_info=$(ip -4 route get 1.1.1.1 2>/dev/null)
-    if [ -n "$route_info" ]; then
-        set -- $route_info
-        gw=""; dev=""; ip4=""
-        while [ "$#" -gt 0 ]; do
-            case "$1" in
-                via) gw="$2"; shift ;;
-                dev) dev="$2"; shift ;;
-                src) ip4="$2"; shift ;;
-            esac
-            shift
-        done
-        net_str="${dev:-?}: ${ip4:-?} (GW: ${gw:-direct})"
-    else
-        net_str="Offline"
-    fi
+my $mode = $ARGV[0] // 'all';
 
-    dns_list=""
-    while read -r k v _; do
-        [ "$k" = "nameserver" ] && dns_list="${dns_list:+$dns_list, }$v"
-    done < /etc/resolv.conf
-    [ -z "$dns_list" ] && dns_list="N/A"
-
-    vpn_if=$(ip -br link show 2>/dev/null | awk '$1 ~ /^(wg|tun|tap|tailscale)/ {printf "%s ", $1}')
-    [ -n "$vpn_if" ] && vpn_str="VPN: ${vpn_if% }" || vpn_str="VPN: Off"
+sub read_first_line {
+    my ($path) = @_;
+    return undef unless -r $path;
+    CORE::open my $fh, '<', $path or return undef;
+    my $line = <$fh>;
+    CORE::close $fh;
+    return undef unless defined $line;
+    chomp $line;
+    return $line;
 }
 
-get_power() {
-    temp_c="N/A"
-    for z in /sys/class/thermal/thermal_zone*; do
-        [ -r "$z/type" ] || continue
-        read -r ztype < "$z/type"
-        case "$ztype" in
-            x86_pkg_temp|TCPU)
-                read -r zval < "$z/temp"
-                temp_c="$((zval / 1000))°C"
-                break
-                ;;
-        esac
-    done
-
-    fan_rpm="N/A"
-    for f in /sys/devices/platform/asus-nb-wmi/hwmon/hwmon*/fan1_input /sys/class/hwmon/hwmon*/fan1_input; do
-        if [ -r "$f" ]; then
-            read -r fr < "$f"
-            fan_rpm="${fr} RPM"
-            break
-        fi
-    done
-
-    bat="N/A"; bstat="AC"; bthresh="?"
-    for b in /sys/class/power_supply/BAT*; do
-        [ -r "$b/capacity" ] || continue
-        read -r bat < "$b/capacity"
-        read -r bstat < "$b/status"
-        [ -r "$b/charge_control_end_threshold" ] && read -r bthresh < "$b/charge_control_end_threshold"
-        break
-    done
-
-    gov=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo "N/A")
-    epp=$(cat /sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference 2>/dev/null || echo "N/A")
-    prof=$(cat /sys/firmware/acpi/platform_profile 2>/dev/null || echo "N/A")
+sub run_capture {
+    my (@cmd) = @_;
+    CORE::open my $fh, '-|', @cmd or return '';
+    local $/;
+    my $out = <$fh>;
+    CORE::close $fh;
+    return $out // '';
 }
 
-get_mem() {
-    mem_line=$(awk '/MemTotal:/ {t=$2} /MemAvailable:/ {a=$2} END {printf "%.1f/%.1f GiB (avail %.1f GiB)", (t-a)/1048576, t/1048576, a/1048576}' /proc/meminfo)
-    mem_short=$(awk '/MemTotal:/ {t=$2} /MemAvailable:/ {a=$2} END {printf "%.1f/%.1fG", (t-a)/1048576, t/1048576}' /proc/meminfo)
-    zram_line=$(awk '/\/dev\/zram0/ {printf "%.0fM / %.0fM", $4/1024, $3/1024}' /proc/swaps)
-    swap_line=$(awk '/\/swapfile/ {printf "%.0fM / %.0fM", $4/1024, $3/1024}' /proc/swaps)
+sub get_net {
+    my $route = run_capture('ip', '-4', 'route', 'get', '1.1.1.1');
+    my $net_str = 'Offline';
+    if ($route =~ /\S/) {
+        my @tok = split /\s+/, $route;
+        my ($gw, $dev, $ip4) = ('direct', '?', '?');
+        for (my $i = 0; $i < @tok; $i++) {
+            $gw  = $tok[$i + 1] if $tok[$i] eq 'via' && $i + 1 < @tok;
+            $dev = $tok[$i + 1] if $tok[$i] eq 'dev' && $i + 1 < @tok;
+            $ip4 = $tok[$i + 1] if $tok[$i] eq 'src' && $i + 1 < @tok;
+        }
+        $net_str = "$dev: $ip4 (GW: $gw)";
+    }
+
+    my @dns;
+    if (-r '/etc/resolv.conf') {
+        open my $fh, '<', '/etc/resolv.conf';
+        while (<$fh>) {
+            if (/^\s*nameserver\s+(\S+)/) {
+                push @dns, $1;
+            }
+        }
+        close $fh;
+    }
+    my $dns_list = @dns ? join(', ', @dns) : 'N/A';
+
+    my $links = run_capture('ip', '-br', 'link', 'show');
+    my @vpns;
+    for my $line (split /\n/, $links) {
+        if ($line =~ /^((?:wg|tun|tap|tailscale)\S*)\s/) {
+            push @vpns, $1;
+        }
+    }
+    my $vpn_str = @vpns ? 'VPN: ' . join(' ', @vpns) : 'VPN: Off';
+    return ($net_str, $dns_list, $vpn_str);
 }
 
-now=$(LC_TIME=C date +"%H:%M • %a %d %b")
+sub get_power {
+    my $temp_c = 'N/A';
+    for my $z (glob '/sys/class/thermal/thermal_zone*') {
+        my $zt = read_first_line("$z/type") // next;
+        if ($zt eq 'x86_pkg_temp' || $zt eq 'TCPU') {
+            my $zv = read_first_line("$z/temp");
+            if (defined $zv && $zv =~ /^-?\d+$/) {
+                $temp_c = int($zv / 1000) . '°C';
+                last;
+            }
+        }
+    }
 
-case "$mode" in
-    power)
-        get_power
-        body="CPU: $temp_c | Fan: $fan_rpm
-Bat: ${bat}% ($bstat, limit ${bthresh}%)
-Gov: $gov | EPP: $epp
-Profile: $prof"
-        notify-send -a "Status Power" -r 999 -t 5500 "Power & Thermal ($now)" "$body"
-        ;;
-    net)
-        get_net
-        body="Interface: $net_str
-DNS: $dns_list
-$vpn_str"
-        notify-send -a "Status Jaringan" -r 999 -t 5500 "Network ($now)" "$body"
-        ;;
-    mem)
-        get_mem
-        body="RAM: $mem_line
-ZRAM: ${zram_line:-nonaktif}
-Swapfile: ${swap_line:-nonaktif}"
-        notify-send -a "Status Memori" -r 999 -t 5500 "Memory & Swap ($now)" "$body"
-        ;;
-    *)
-        get_net
-        get_power
-        get_mem
-        vol_raw=$(wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null)
-        vol=$(awk -v s="$vol_raw" 'BEGIN{split(s,a," "); printf "%d%%", a[2]*100}')
-        case "$vol_raw" in
-            *MUTED*) vol="${vol} (M)" ;;
-        esac
-        body="Net: $net_str
-DNS: $dns_list | $vpn_str
-CPU: $temp_c | RAM: $mem_short | Vol: $vol
-Bat: ${bat}% ($bstat)"
-        notify-send -a "Status Sistem" -r 999 -t 5500 "$now" "$body"
-        ;;
-esac
+    my $fan_rpm = 'N/A';
+    for my $f (
+        glob('/sys/devices/platform/asus-nb-wmi/hwmon/hwmon*/fan1_input'),
+        glob('/sys/class/hwmon/hwmon*/fan1_input'),
+    ) {
+        my $fr = read_first_line($f);
+        if (defined $fr && $fr =~ /^\d+$/) {
+            $fan_rpm = "$fr RPM";
+            last;
+        }
+    }
+
+    my ($bat, $bstat, $bthresh) = ('N/A', 'AC', '?');
+    for my $b (glob '/sys/class/power_supply/BAT*') {
+        my $cap = read_first_line("$b/capacity") // next;
+        $bat     = $cap;
+        $bstat   = read_first_line("$b/status") // 'AC';
+        $bthresh = read_first_line("$b/charge_control_end_threshold") // '?';
+        last;
+    }
+
+    my $gov  = read_first_line('/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor') // 'N/A';
+    my $epp  = read_first_line('/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference') // 'N/A';
+    my $prof = read_first_line('/sys/firmware/acpi/platform_profile') // 'N/A';
+    return ($temp_c, $fan_rpm, $bat, $bstat, $bthresh, $gov, $epp, $prof);
+}
+
+sub get_mem {
+    my ($total_kb, $avail_kb) = (0, 0);
+    open my $mfh, '<', '/proc/meminfo';
+    while (<$mfh>) {
+        $total_kb = $1 if /^MemTotal:\s+(\d+)/;
+        $avail_kb = $1 if /^MemAvailable:\s+(\d+)/;
+    }
+    close $mfh;
+
+    my $mem_line  = sprintf('%.1f/%.1f GiB (avail %.1f GiB)', ($total_kb - $avail_kb) / 1048576, $total_kb / 1048576, $avail_kb / 1048576);
+    my $mem_short = sprintf('%.1f/%.1fG', ($total_kb - $avail_kb) / 1048576, $total_kb / 1048576);
+
+    my ($zram_line, $swap_line) = ('nonaktif', 'nonaktif');
+    if (-r '/proc/swaps') {
+        open my $sfh, '<', '/proc/swaps';
+        while (<$sfh>) {
+            my @c = split /\s+/;
+            next unless @c >= 4;
+            if ($c[0] eq '/dev/zram0') {
+                $zram_line = sprintf('%.0fM / %.0fM', $c[3] / 1024, $c[2] / 1024);
+            } elsif ($c[0] eq '/swapfile') {
+                $swap_line = sprintf('%.0fM / %.0fM', $c[3] / 1024, $c[2] / 1024);
+            }
+        }
+        close $sfh;
+    }
+    return ($mem_line, $mem_short, $zram_line, $swap_line);
+}
+
+my $old_lc = $ENV{LC_TIME};
+$ENV{LC_TIME} = 'C';
+my $now = strftime('%H:%M • %a %d %b', localtime);
+if (defined $old_lc) { $ENV{LC_TIME} = $old_lc; } else { delete $ENV{LC_TIME}; }
+
+if ($mode eq 'power') {
+    my ($temp_c, $fan_rpm, $bat, $bstat, $bthresh, $gov, $epp, $prof) = get_power();
+    my $body = "CPU: $temp_c | Fan: $fan_rpm\nBat: ${bat}% ($bstat, limit ${bthresh}%)\nGov: $gov | EPP: $epp\nProfile: $prof";
+    system('notify-send', '-a', 'Status Power', '-r', '999', '-t', '5500', "Power & Thermal ($now)", $body);
+} elsif ($mode eq 'net') {
+    my ($net_str, $dns_list, $vpn_str) = get_net();
+    my $body = "Interface: $net_str\nDNS: $dns_list\n$vpn_str";
+    system('notify-send', '-a', 'Status Jaringan', '-r', '999', '-t', '5500', "Network ($now)", $body);
+} elsif ($mode eq 'mem') {
+    my ($mem_line, undef, $zram_line, $swap_line) = get_mem();
+    my $body = "RAM: $mem_line\nZRAM: $zram_line\nSwapfile: $swap_line";
+    system('notify-send', '-a', 'Status Memori', '-r', '999', '-t', '5500', "Memory & Swap ($now)", $body);
+} else {
+    my ($net_str, $dns_list, $vpn_str) = get_net();
+    my ($temp_c, undef, $bat, $bstat) = get_power();
+    my (undef, $mem_short) = get_mem();
+    my $vol_raw = run_capture('wpctl', 'get-volume', '@DEFAULT_AUDIO_SINK@');
+    my $vol = '0%';
+    if ($vol_raw =~ /Volume:\s+([0-9.]+)/) {
+        $vol = int($1 * 100) . '%';
+    }
+    $vol .= ' (M)' if $vol_raw =~ /MUTED/;
+    my $body = "Net: $net_str\nDNS: $dns_list | $vpn_str\nCPU: $temp_c | RAM: $mem_short | Vol: $vol\nBat: ${bat}% ($bstat)";
+    system('notify-send', '-a', 'Status Sistem', '-r', '999', '-t', '5500', $now, $body);
+}

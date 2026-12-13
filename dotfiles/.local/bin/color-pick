@@ -1,10 +1,32 @@
-#!/bin/sh
-if command -v hyprpicker >/dev/null 2>&1; then
-    hex=$(hyprpicker -a 2>/dev/null)
-    [ -n "$hex" ] && notify-send -r 986 -t 3000 "Color Picker" "Warna $hex disalin ke clipboard"
-elif command -v wl-color-picker >/dev/null 2>&1; then
-    hex=$(wl-color-picker clipboard 2>/dev/null)
-    [ -n "$hex" ] && notify-send -r 986 -t 3000 "Color Picker" "Warna $hex disalin ke clipboard"
-else
-    notify-send -u normal -r 986 -t 4000 "Color Picker" "Pasang paket: sudo pacman -S hyprpicker"
-fi
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use autodie;
+
+sub has_bin {
+    my ($name) = @_;
+    for my $d (split /:/, ($ENV{PATH} // '')) {
+        return 1 if -x "$d/$name";
+    }
+    return 0;
+}
+
+sub run_capture {
+    my (@cmd) = @_;
+    CORE::open my $fh, '-|', @cmd or return '';
+    local $/;
+    my $out = <$fh> // '';
+    CORE::close $fh;
+    chomp $out;
+    return $out;
+}
+
+if (has_bin('hyprpicker')) {
+    my $hex = run_capture('hyprpicker', '-a');
+    system('notify-send', '-r', '986', '-t', '3000', 'Color Picker', "Warna $hex disalin ke clipboard") if $hex ne '';
+} elsif (has_bin('wl-color-picker')) {
+    my $hex = run_capture('wl-color-picker', 'clipboard');
+    system('notify-send', '-r', '986', '-t', '3000', 'Color Picker', "Warna $hex disalin ke clipboard") if $hex ne '';
+} else {
+    system('notify-send', '-u', 'normal', '-r', '986', '-t', '4000', 'Color Picker', 'Pasang paket: sudo pacman -S hyprpicker');
+}

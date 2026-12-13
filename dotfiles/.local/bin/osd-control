@@ -1,70 +1,103 @@
-#!/bin/sh
-mode="audio"
-case "$1" in
-    vol-up)
-        wpctl set-mute @DEFAULT_AUDIO_SINK@ 0
-        wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+
-        ;;
-    vol-down)
-        wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-
-        raw_chk=$(wpctl get-volume @DEFAULT_AUDIO_SINK@)
-        pct_chk=$(awk -v s="$raw_chk" 'BEGIN{split(s,a," "); printf "%d", a[2]*100}')
-        if [ "$pct_chk" -le 0 ]; then
-            wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.00
-            wpctl set-mute @DEFAULT_AUDIO_SINK@ 1
-        fi
-        ;;
-    vol-mute)
-        wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle
-        ;;
-    mic-mute)
-        wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle
-        mic=$(wpctl get-volume @DEFAULT_AUDIO_SOURCE@)
-        notify-send -r 992 -t 1500 "Microphone" "$mic"
-        exit 0
-        ;;
-    bri-up)
-        brightnessctl -q set +5%
-        mode="bri"
-        ;;
-    bri-down)
-        brightnessctl -q set 5%-
-        mode="bri"
-        ;;
-esac
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use autodie;
+use POSIX qw(setsid);
 
-wob_sock="/tmp/wob.sock"
-use_wob=0
-[ -p "$wob_sock" ] && pgrep -x wob >/dev/null 2>&1 && use_wob=1
+my $action = $ARGV[0] // '';
+my $mode   = 'audio';
 
-if [ "$mode" = "bri" ]; then
-    bri=$(brightnessctl -m)
-    bri=${bri#*,*,*,}
-    bri=${bri%%,*}
-    pct=${bri%\%}
-    if [ "$use_wob" -eq 1 ]; then
-        printf '%s\n' "$pct" > "$wob_sock"
-    else
-        notify-send -r 992 -t 1500 "Layar" "Kecerahan: $bri"
-    fi
-else
-    raw=$(wpctl get-volume @DEFAULT_AUDIO_SINK@)
-    pct=$(awk -v s="$raw" 'BEGIN{split(s,a," "); printf "%d", a[2]*100}')
-    case "$raw" in
-        *MUTED*)
-            if [ "$use_wob" -eq 1 ]; then
-                printf '%s muted\n' "$pct" > "$wob_sock"
-            else
-                notify-send -r 992 -t 1500 "Audio" "Volume: MUTED"
-            fi
-            ;;
-        *)
-            if [ "$use_wob" -eq 1 ]; then
-                printf '%s\n' "$pct" > "$wob_sock"
-            else
-                notify-send -r 992 -t 1500 "Audio" "Volume: ${pct}%"
-            fi
-            pw-play /usr/share/sounds/freedesktop/stereo/audio-volume-change.oga >/dev/null 2>&1 &
-            ;;
-    esac
-fi
+sub run_capture {
+    my (@cmd) = @_;
+    CORE::open my $fh, '-|', @cmd or return '';
+    local $/;
+    my $out = <$fh>;
+    CORE::close $fh;
+    return $out // '';
+}
+
+sub spawn_detached {
+    my (@cmd) = @_;
+    my $pid = CORE::fork();
+    return unless defined $pid;
+    if ($pid == 0) {
+        setsid();
+        CORE::open STDIN, '<', '/dev/null';
+        CORE::open STDOUT, '>', '/dev/null';
+        CORE::open STDERR, '>', '/dev/null';
+        { exec @cmd; }
+        POSIX::_exit(1);
+    }
+}
+
+if ($action eq 'vol-up') {
+    system('wpctl', 'set-mute', '@DEFAULT_AUDIO_SINK@', '0');
+    system('wpctl', 'set-volume', '-l', '1.0', '@DEFAULT_AUDIO_SINK@', '5%+');
+} elsif ($action eq 'vol-down') {
+    system('wpctl', 'set-volume', '@DEFAULT_AUDIO_SINK@', '5%-');
+    my $raw_chk = run_capture('wpctl', 'get-volume', '@DEFAULT_AUDIO_SINK@');
+    if ($raw_chk =~ /Volume:\s+([0-9.]+)/ && int($1 * 100) <= 0) {
+        system('wpctl', 'set-volume', '@DEFAULT_AUDIO_SINK@', '0.00');
+        system('wpctl', 'set-mute', '@DEFAULT_AUDIO_SINK@', '1');
+    }
+} elsif ($action eq 'vol-mute') {
+    system('wpctl', 'set-mute', '@DEFAULT_AUDIO_SINK@', 'toggle');
+} elsif ($action eq 'mic-mute') {
+    system('wpctl', 'set-mute', '@DEFAULT_AUDIO_SOURCE@', 'toggle');
+    my $mic = run_capture('wpctl', 'get-volume', '@DEFAULT_AUDIO_SOURCE@');
+    chomp $mic;
+    system('notify-send', '-r', '992', '-t', '1500', 'Microphone', $mic);
+    exit 0;
+} elsif ($action eq 'bri-up') {
+    system('brightnessctl', '-q', 'set', '+5%');
+    $mode = 'bri';
+} elsif ($action eq 'bri-down') {
+    system('brightnessctl', '-q', 'set', '5%-');
+    $mode = 'bri';
+}
+
+my $wob_sock = '/tmp/wob.sock';
+my $use_wob  = 0;
+if (-p $wob_sock) {
+    my $pfh;
+    if (CORE::open $pfh, '-|', 'pgrep', '-x', 'wob') {
+        my $out = <$pfh>;
+        CORE::close $pfh;
+        $use_wob = 1 if defined $out && $out =~ /\d/;
+    }
+}
+
+sub write_wob {
+    my ($msg) = @_;
+    CORE::open my $wfh, '>', $wob_sock or return 0;
+    print {$wfh} "$msg\n";
+    CORE::close $wfh;
+    return 1;
+}
+
+if ($mode eq 'bri') {
+    my $bri_m = run_capture('brightnessctl', '-m');
+    my @cols  = split /,/, $bri_m;
+    my $bri   = $cols[3] // '0%';
+    my $pct   = $bri;
+    $pct =~ s/%$//;
+    if ($use_wob && write_wob($pct)) {
+        exit 0;
+    }
+    system('notify-send', '-r', '992', '-t', '1500', 'Layar', "Kecerahan: $bri");
+} else {
+    my $raw = run_capture('wpctl', 'get-volume', '@DEFAULT_AUDIO_SINK@');
+    my $pct = 0;
+    $pct = int($1 * 100) if $raw =~ /Volume:\s+([0-9.]+)/;
+    if ($raw =~ /MUTED/) {
+        if ($use_wob && write_wob("$pct muted")) {
+            exit 0;
+        }
+        system('notify-send', '-r', '992', '-t', '1500', 'Audio', 'Volume: MUTED');
+    } else {
+        if (!$use_wob || !write_wob($pct)) {
+            system('notify-send', '-r', '992', '-t', '1500', 'Audio', "Volume: ${pct}%");
+        }
+        spawn_detached('pw-play', '/usr/share/sounds/freedesktop/stereo/audio-volume-change.oga');
+    }
+}

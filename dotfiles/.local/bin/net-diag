@@ -1,174 +1,228 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use autodie;
+use File::Basename qw(dirname);
+use File::Path qw(make_path);
+use IPC::Open2;
+use Socket qw(AF_INET SOCK_DGRAM SOL_SOCKET SO_BROADCAST inet_aton pack_sockaddr_in);
 
-WOL_DB="${XDG_CONFIG_HOME:-$HOME/.config}/wol-hosts.tsv"
-mkdir -p "$(dirname "$WOL_DB")"
-touch "$WOL_DB"
-
-clip_host() {
-    local c
-    c=$(wl-paste -n 2>/dev/null | tr -d '\r\n' || true)
-    if [[ "$c" =~ ^[A-Za-z0-9._-]+(:[0-9]+)?$ ]]; then
-        printf '%s' "${c%%:*}"
-    else
-        printf '1.1.1.1'
-    fi
+my $home    = $ENV{HOME} // '/home/yusrTix';
+my $xdg_cfg = $ENV{XDG_CONFIG_HOME} // "$home/.config";
+my $wol_db  = "$xdg_cfg/wol-hosts.tsv";
+make_path(dirname($wol_db)) unless -d dirname($wol_db);
+if (!-e $wol_db) {
+    open my $tfh, '>>', $wol_db;
+    close $tfh;
 }
 
-menu=$'1. Ping & Tracepath Target\n2. Port & TCP Check + Listening (ss)\n3. Copy IP Lokal & Gateway\n4. Copy IP Publik\n5. Flush DNS / Restart NetworkManager\n6. Wake-on-LAN (WoL)\n7. Command Snippets (Copy ke Clipboard)'
+sub fuzzel_pick {
+    my ($input, $prompt, $width, $lines) = @_;
+    my ($out_fh, $in_fh);
+    my $pid = eval { open2($out_fh, $in_fh, 'fuzzel', '--dmenu', "--prompt=$prompt", "--width=$width", "--lines=$lines") };
+    return '' unless $pid;
+    print {$in_fh} $input;
+    CORE::close $in_fh;
+    local $/;
+    my $sel = <$out_fh> // '';
+    CORE::close $out_fh;
+    waitpid($pid, 0);
+    chomp $sel;
+    return $sel;
+}
 
-choice=$(printf '%s\n' "$menu" | fuzzel --dmenu --prompt="IT Quick-Tools ❯ " --width=48 --lines=7 || true)
-[ -z "$choice" ] && exit 0
+sub clip_host {
+    my $c = '';
+    if (CORE::open my $pfh, '-|', 'wl-paste', '-n') {
+        local $/;
+        $c = <$pfh> // '';
+        CORE::close $pfh;
+    }
+    $c =~ s/[\r\n]//g;
+    if ($c =~ /^[A-Za-z0-9._-]+(?::\d+)?$/) {
+        $c =~ s/:.*$//;
+        return $c;
+    }
+    return '1.1.1.1';
+}
 
-case "$choice" in
-    "1."*)
-        def=$(clip_host)
-        target=$(printf '%s' "$def" | fuzzel --dmenu --prompt="Ping/Trace Host ❯ " --width=40 --lines=1 || true)
-        [ -z "$target" ] && exit 0
-        exec footclient --app-id=tui-app --title="Net Diag: $target" -e bash -c '
-            echo "=== PING $1 ==="
-            ping -c 5 "$1" || true
-            echo ""
-            echo "=== TRACEPATH $1 ==="
-            tracepath -n "$1" || true
-            echo ""
-            read -rp "Tekan Enter untuk menutup..."
-        ' _ "$target"
-        ;;
-    "2."*)
-        def=$(clip_host)
-        hp=$(printf '%s:3389' "$def" | fuzzel --dmenu --prompt="Host:Port (atau kosong = ss) ❯ " --width=44 --lines=1 || true)
-        exec footclient --app-id=tui-app --title="Port & Socket Check" -e bash -c '
-            if [ -n "$1" ]; then
-                python3 - "$1" <<PY
-import socket, sys, time
-s_arg = sys.argv[1]
-if ":" in s_arg:
-    host, port = s_arg.rsplit(":", 1)
-    ports = [int(p) for p in port.split(",")]
-else:
-    host, ports = s_arg, [22, 80, 443, 445, 3389]
-for p in ports:
-    t0 = time.monotonic()
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.settimeout(2.0)
-    try:
-        rc = sock.connect_ex((host, p))
-        ms = (time.monotonic() - t0) * 1000
-        st = "OPEN" if rc == 0 else "CLOSED"
-        print(f"{host}:{p:<6} -> {st} ({ms:.1f} ms)")
-    except Exception as e:
-        print(f"{host}:{p:<6} -> ERROR ({e})")
-    finally:
-        sock.close()
-PY
-                echo ""
-            fi
-            echo "=== LOCAL LISTENING SOCKETS ==="
-            ss -tulpn
-            echo ""
-            read -rp "Tekan Enter untuk menutup..."
-        ' _ "$hp"
-        ;;
-    "3."*)
-        route_info=$(ip -4 route get 1.1.1.1 2>/dev/null || true)
-        if [ -n "$route_info" ]; then
-            set -- $route_info
-            gw="" dev="" ip4=""
-            while [ "$#" -gt 0 ]; do
-                case "$1" in
-                    via) gw="$2"; shift ;;
-                    dev) dev="$2"; shift ;;
-                    src) ip4="$2"; shift ;;
-                esac
-                shift
-            done
-            out="${ip4} (dev:${dev} gw:${gw:-direct})"
-            printf '%s' "$ip4" | wl-copy
-            notify-send -r 994 -t 3500 "IP Lokal Disalin" "$out"
-        else
-            notify-send -u critical -r 994 "Jaringan" "Tidak ada rute IPv4 aktif."
-        fi
-        ;;
-    "4."*)
-        pub=$(curl -fsS --max-time 4 https://api.ipify.org 2>/dev/null || true)
-        if [ -n "$pub" ]; then
-            printf '%s' "$pub" | wl-copy
-            notify-send -r 994 -t 3500 "IP Publik Disalin" "$pub"
-        else
-            notify-send -u critical -r 994 "IP Publik" "Gagal mengambil IP publik."
-        fi
-        ;;
-    "5."*)
-        exec footclient --app-id=tui-small --title="Restart NetworkManager" -e bash -c '
-            echo "Merestart NetworkManager via dinitctl..."
-            if sudo dinitctl restart NetworkManager; then
-                echo "NetworkManager berhasil direstart."
-            else
-                nmcli networking off && sleep 1 && nmcli networking on
-            fi
-            sleep 1
-        '
-        ;;
-    "6."*)
-        saved=$(awk -F'\t' 'NF>=2 {printf "[WoL] %s (%s)\n", $1, $2}' "$WOL_DB")
-        wmenu=$'+ Tambah Host WoL\n> Kirim MAC Langsung'
-        [ -n "$saved" ] && wmenu="${saved}"$'\n'"${wmenu}"
-        lines=$(printf '%s\n' "$wmenu" | wc -l)
-        [ "$lines" -gt 10 ] && lines=10
-        wpick=$(printf '%s\n' "$wmenu" | fuzzel --dmenu --prompt="Wake-on-LAN ❯ " --width=48 --lines="$lines" || true)
-        [ -z "$wpick" ] && exit 0
-        mac=""
-        bcast="255.255.255.255"
-        case "$wpick" in
-            "[WoL] "*)
-                hname="${wpick#\[WoL\] }"
-                hname="${hname% \(*}"
-                IFS=$'\t' read -r _ mac bcast < <(awk -F'\t' -v n="$hname" '$1==n {print; exit}' "$WOL_DB")
-                bcast="${bcast:-255.255.255.255}"
-                ;;
-            "+ Tambah Host WoL")
-                wn=$(printf '' | fuzzel --dmenu --prompt="Nama Host ❯ " --width=36 --lines=0 || true)
-                [ -z "$wn" ] && exit 0
-                wm=$(printf '' | fuzzel --dmenu --prompt="MAC (AA:BB:CC:DD:EE:FF) ❯ " --width=36 --lines=0 || true)
-                [ -z "$wm" ] && exit 0
-                wb=$(printf '255.255.255.255' | fuzzel --dmenu --prompt="Broadcast IP ❯ " --width=36 --lines=1 || true)
-                printf '%s\t%s\t%s\n' "$wn" "$wm" "${wb:-255.255.255.255}" >> "$WOL_DB"
-                mac="$wm"
-                bcast="${wb:-255.255.255.255}"
-                ;;
-            "> Kirim MAC Langsung")
-                mac=$(printf '' | fuzzel --dmenu --prompt="MAC Address ❯ " --width=36 --lines=0 || true)
-                ;;
-        esac
-        [ -z "$mac" ] && exit 0
-        python3 - "$mac" "$bcast" <<'PY'
-import socket, sys
-mac = sys.argv[1].replace(":", "").replace("-", "")
-bcast = sys.argv[2]
-pkt = b"\xff" * 6 + bytes.fromhex(mac) * 16
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-s.sendto(pkt, (bcast, 9))
-s.close()
-PY
-        notify-send -r 994 -t 3000 "Wake-on-LAN" "Magic packet dikirim ke $mac ($bcast)"
-        ;;
-    "7."*)
-        snippets=$'Cek Port Listening       | ss -tulpn
-Cek Route & IPv4         | ip -4 route show && ip -4 -br addr
-Ping Jitter Cepat        | ping -c 10 -i 0.2 1.1.1.1
-Tracepath Tanpa DNS      | tracepath -n 1.1.1.1
-Cek Header HTTP/TLS      | curl -Ivk --max-time 5 https://
-Cek Expire SSL Cert      | openssl s_client -connect HOST:443 -servername HOST </dev/null 2>/dev/null | openssl x509 -noout -dates -subject
-Scan Wi-Fi SSID          | nmcli device wifi list --rescan yes
-Status Service Dinit     | dinitctl list
-Log Kernel Terakhir      | sudo dmesg -T | tail -n 40
-Cek Kesehatan NVMe       | sudo smartctl -a /dev/nvme0n1'
-        snip=$(printf '%s\n' "$snippets" | fuzzel --dmenu --prompt="Snippet ❯ " --width=76 --lines=10 || true)
-        [ -z "$snip" ] && exit 0
-        cmd="${snip#* | }"
-        printf '%s' "$cmd" | wl-copy
-        notify-send -r 994 -t 3000 "Snippet Disalin" "$cmd"
-        ;;
-esac
+sub wl_copy_text {
+    my ($txt) = @_;
+    if (CORE::open my $wfh, '|-', 'wl-copy') {
+        print {$wfh} $txt;
+        CORE::close $wfh;
+    }
+}
+
+my $menu = join("\n",
+    '1. Ping & Tracepath Target',
+    '2. Port & TCP Check + Listening (ss)',
+    '3. Copy IP Lokal & Gateway',
+    '4. Copy IP Publik',
+    '5. Flush DNS (dnscrypt-proxy) / Restart NM',
+    '6. Wake-on-LAN (WoL)',
+    '7. Command Snippets (Copy ke Clipboard)',
+) . "\n";
+
+my %arg_map = (
+    ping  => '1.',
+    port  => '2.',
+    ip    => '3.',
+    pubip => '4.',
+    dns   => '5.',
+    wol   => '6.',
+);
+
+my $arg    = $ARGV[0] // '';
+my $choice = exists $arg_map{$arg} ? $arg_map{$arg} : fuzzel_pick($menu, 'IT Quick-Tools ❯ ', 48, 7);
+exit 0 if $choice eq '';
+
+if ($choice =~ /^1\./) {
+    my $target = fuzzel_pick(clip_host(), 'Ping/Trace Host ❯ ', 40, 1);
+    exit 0 if $target eq '';
+    CORE::exec 'footclient', '--app-id=tui-app', "--title=Net Diag: $target", '-e', 'sh', '-c',
+        'echo "=== PING $1 ==="; ping -c 5 "$1" || true; echo ""; echo "=== TRACEPATH $1 ==="; tracepath -n "$1" || true; echo ""; printf "Tekan Enter untuk menutup..."; read -r _',
+        '_', $target;
+} elsif ($choice =~ /^2\./) {
+    my $hp = fuzzel_pick(clip_host() . ':3389', 'Host:Port (atau kosong = ss) ❯ ', 44, 1);
+    my $perl_check = <<'END_PL';
+use strict;
+use warnings;
+use IO::Socket::INET;
+use Time::HiRes qw(time);
+my $arg = $ARGV[0] // '';
+if ($arg ne '') {
+    my ($host, @ports);
+    if ($arg =~ /^(.+):([0-9,]+)$/) {
+        $host = $1;
+        @ports = grep { /^\d+$/ } split /,/, $2;
+    } else {
+        $host = $arg;
+        @ports = (22, 80, 443, 445, 3389);
+    }
+    for my $p (@ports) {
+        my $t0 = time();
+        my $sock = IO::Socket::INET->new(PeerAddr => $host, PeerPort => $p, Proto => 'tcp', Timeout => 2);
+        my $ms = (time() - $t0) * 1000;
+        my $st = $sock ? 'OPEN' : 'CLOSED';
+        printf "%s:%-6d -> %s (%.1f ms)\n", $host, $p, $st, $ms;
+        close $sock if $sock;
+    }
+} else {
+    system('ss', '-tulpn');
+}
+print "\nTekan Enter untuk menutup...";
+<STDIN>;
+END_PL
+    CORE::exec 'footclient', '--app-id=tui-app', '--title=Port & Socket Check', '-e', 'perl', '-e', $perl_check, $hp;
+} elsif ($choice =~ /^3\./) {
+    my $route = '';
+    if (CORE::open my $rfh, '-|', 'ip', '-4', 'route', 'get', '1.1.1.1') {
+        local $/;
+        $route = <$rfh> // '';
+        CORE::close $rfh;
+    }
+    if ($route =~ /\S/) {
+        my ($gw, $dev, $ip4) = ('direct', '?', '');
+        my @tok = split /\s+/, $route;
+        for (my $i = 0; $i < @tok; $i++) {
+            $gw  = $tok[$i + 1] if $tok[$i] eq 'via' && $i + 1 < @tok;
+            $dev = $tok[$i + 1] if $tok[$i] eq 'dev' && $i + 1 < @tok;
+            $ip4 = $tok[$i + 1] if $tok[$i] eq 'src' && $i + 1 < @tok;
+        }
+        wl_copy_text($ip4);
+        CORE::system('notify-send', '-r', '994', '-t', '3500', 'IP Lokal Disalin', "$ip4 (dev:$dev gw:$gw)");
+    } else {
+        CORE::system('notify-send', '-u', 'critical', '-r', '994', 'Jaringan', 'Tidak ada rute IPv4 aktif.');
+    }
+} elsif ($choice =~ /^4\./) {
+    my $pub = '';
+    if (CORE::open my $cfh, '-|', 'curl', '-fsS', '--max-time', '4', 'https://api.ipify.org') {
+        local $/;
+        $pub = <$cfh> // '';
+        CORE::close $cfh;
+    }
+    $pub =~ s/\s+$//;
+    if ($pub ne '') {
+        wl_copy_text($pub);
+        CORE::system('notify-send', '-r', '994', '-t', '3500', 'IP Publik Disalin', $pub);
+    } else {
+        CORE::system('notify-send', '-u', 'critical', '-r', '994', 'IP Publik', 'Gagal mengambil IP publik.');
+    }
+} elsif ($choice =~ /^5\./) {
+    CORE::exec 'footclient', '--app-id=tui-small', '--title=Flush DNS & Restart Network', '-e', 'sh', '-c',
+        'if [ -e /etc/dinit.d/dnscrypt-proxy ]; then echo "Merestart dnscrypt-proxy via dinitctl..."; sudo dinitctl restart dnscrypt-proxy || true; fi; echo "Merestart NetworkManager via dinitctl..."; if sudo dinitctl restart NetworkManager; then echo "NetworkManager berhasil direstart."; else nmcli networking off && sleep 1 && nmcli networking on; fi; echo ""; echo "Uji resolusi DNS (archlinux.org):"; getent hosts archlinux.org || echo "Gagal resolusi DNS"; sleep 2';
+} elsif ($choice =~ /^6\./) {
+    my @saved;
+    my %wol_map;
+    open my $wfh, '<', $wol_db;
+    while (<$wfh>) {
+        chomp;
+        my ($n, $m, $b) = split /\t/, $_, 3;
+        next unless defined $n && defined $m && $m ne '';
+        $b ||= '255.255.255.255';
+        push @saved, "[WoL] $n ($m)";
+        $wol_map{$n} = [ $m, $b ];
+    }
+    close $wfh;
+
+    my @wmenu = (@saved, '+ Tambah Host WoL', '> Kirim MAC Langsung');
+    my $lines = @wmenu > 10 ? 10 : scalar(@wmenu);
+    my $wpick = fuzzel_pick(join("\n", @wmenu) . "\n", 'Wake-on-LAN ❯ ', 48, $lines);
+    exit 0 if $wpick eq '';
+
+    my ($mac, $bcast) = ('', '255.255.255.255');
+    if ($wpick =~ /^\[WoL\] (.+?) \(/) {
+        my $hname = $1;
+        if (exists $wol_map{$hname}) {
+            ($mac, $bcast) = @{$wol_map{$hname}};
+        }
+    } elsif ($wpick eq '+ Tambah Host WoL') {
+        my $wn = fuzzel_pick('', 'Nama Host ❯ ', 36, 0);
+        exit 0 if $wn eq '';
+        my $wm = fuzzel_pick('', 'MAC (AA:BB:CC:DD:EE:FF) ❯ ', 36, 0);
+        exit 0 if $wm eq '';
+        my $wb = fuzzel_pick('255.255.255.255', 'Broadcast IP ❯ ', 36, 1) || '255.255.255.255';
+        open my $afh, '>>', $wol_db;
+        print {$afh} "$wn\t$wm\t$wb\n";
+        close $afh;
+        ($mac, $bcast) = ($wm, $wb);
+    } elsif ($wpick eq '> Kirim MAC Langsung') {
+        $mac = fuzzel_pick('', 'MAC Address ❯ ', 36, 0);
+    }
+    exit 0 if $mac eq '';
+
+    my $hex = $mac;
+    $hex =~ s/[:-]//g;
+    if ($hex !~ /^[0-9a-fA-F]{12}$/) {
+        CORE::system('notify-send', '-u', 'critical', '-r', '994', 'Wake-on-LAN', "Format MAC tidak valid: $mac");
+        exit 1;
+    }
+    my $pkt = ("\xff" x 6) . (pack('H12', $hex) x 16);
+    my $ip_bin = inet_aton($bcast);
+    die "Broadcast IP tidak valid: $bcast\n" unless defined $ip_bin;
+    socket(my $sock, AF_INET, SOCK_DGRAM, 0);
+    setsockopt($sock, SOL_SOCKET, SO_BROADCAST, 1);
+    send($sock, $pkt, 0, pack_sockaddr_in(9, $ip_bin));
+    close $sock;
+    CORE::system('notify-send', '-r', '994', '-t', '3000', 'Wake-on-LAN', "Magic packet dikirim ke $mac ($bcast)");
+} elsif ($choice =~ /^7\./) {
+    my $snippets = join("\n",
+        'Cek Port Listening       | ss -tulpn',
+        'Cek Route & IPv4         | ip -4 route show && ip -4 -br addr',
+        'Ping Jitter Cepat        | ping -c 10 -i 0.2 1.1.1.1',
+        'Tracepath Tanpa DNS      | tracepath -n 1.1.1.1',
+        'Cek Header HTTP/TLS      | curl -Ivk --max-time 5 https://',
+        'Cek Expire SSL Cert      | openssl s_client -connect HOST:443 -servername HOST </dev/null 2>/dev/null | openssl x509 -noout -dates -subject',
+        'Scan Wi-Fi SSID          | nmcli device wifi list --rescan yes',
+        'Status Service Dinit     | dinitctl list',
+        'Log Kernel Terakhir      | sudo dmesg -T | tail -n 40',
+        'Cek Kesehatan NVMe       | sudo smartctl -a /dev/nvme0n1',
+    ) . "\n";
+    my $snip = fuzzel_pick($snippets, 'Snippet ❯ ', 76, 10);
+    exit 0 if $snip eq '';
+    my (undef, $cmd) = split / \| /, $snip, 2;
+    exit 0 unless defined $cmd;
+    wl_copy_text($cmd);
+    CORE::system('notify-send', '-r', '994', '-t', '3000', 'Snippet Disalin', $cmd);
+}

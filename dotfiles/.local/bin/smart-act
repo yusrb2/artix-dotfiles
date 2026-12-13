@@ -1,106 +1,130 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use autodie;
+use File::Path qw(make_path);
+use IO::Socket::INET;
+use IPC::Open2;
+use POSIX qw(setsid strftime);
 
-clip=$(wl-paste -n 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)
-[ -z "$clip" ] && notify-send -r 988 -t 2000 "Smart Act" "Clipboard kosong." && exit 0
+my $home = $ENV{HOME} // '/home/yusrTix';
 
-if [[ "$clip" =~ ^https?:// ]]; then
-    act=$(printf 'Putar Audio Latar (MPV)\nBuka di Browser\nSimpan ke Quick-Note' | fuzzel --dmenu --prompt="URL Action ❯ " --width=40 --lines=3 || true)
-    case "$act" in
-        "Putar Audio Latar (MPV)")
-            pkill -f "mpv-bg.sock" 2>/dev/null || true
-            rm -f /tmp/mpv-bg.sock
-            setsid -f mpv --no-video --ytdl=yes --input-ipc-server=/tmp/mpv-bg.sock "$clip" >/dev/null 2>&1
-            notify-send -r 997 -t 3000 "BG Audio" "Memutar URL di latar belakang..."
-            ;;
-        "Buka di Browser")
-            setsid -f xdg-open "$clip" >/dev/null 2>&1
-            ;;
-        "Simpan ke Quick-Note")
-            mkdir -p "$HOME/Notes"
-            printf '\n- [%s] %s\n' "$(date +%H:%M)" "$clip" >> "$HOME/Notes/$(date +%Y-%m-%d).md"
-            notify-send -r 988 -t 2500 "Quick-Note" "URL disimpan ke catatan hari ini"
-            ;;
-    esac
-elif [ -d "$clip" ]; then
-    exec footclient --app-id=tui-yazi -e yazi "$clip"
-elif [ -f "$clip" ]; then
-    exec footclient --app-id=tui-micro -e micro "$clip"
-elif [[ "$clip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(:[0-9]+)?$ || ( "$clip" =~ ^[A-Za-z0-9._-]+(:[0-9]+)?$ && "$clip" == *.* ) ]]; then
-    host="${clip%%:*}"
-    port="${clip##*:}"
-    [ "$port" = "$clip" ] && port="3389"
-    act=$(printf 'RDP Connect (rdp-winpro)\nPing Host\nPort Check\nSSH Connect' | fuzzel --dmenu --prompt="Host ($clip) ❯ " --width=40 --lines=4 || true)
-    case "$act" in
-        "RDP Connect (rdp-winpro)")
-            RDP_HOST="$host" RDP_PORT="$port" exec /home/yusrTix/.local/bin/rdp-winpro --prompt
-            ;;
-        "Ping Host")
-            exec footclient --app-id=tui-ping --title="Ping: $host" -e sh -c '
-                if command -v gping >/dev/null 2>&1; then
-                    exec gping "$1"
-                elif command -v trip >/dev/null 2>&1; then
-                    exec trip "$1"
-                else
-                    ping -c 10 "$1"
-                    printf "\nTekan Enter..."
-                    read -r _
-                fi
-            ' _ "$host"
-            ;;
-        "Port Check")
-            p_in=$(printf '%s' "$port" | fuzzel --dmenu --prompt="Port (atau daftar koma) ❯ " --width=36 --lines=1 || true)
-            [ -z "$p_in" ] && exit 0
-            exec footclient --app-id=tui-app --title="Port Check: $host" -e bash -c '
-                if command -v nc >/dev/null 2>&1; then
-                    IFS=, read -ra ps <<< "$2"
-                    for p in "${ps[@]}"; do
-                        nc -zv -w 2 "$1" "$p" || true
-                    done
-                else
-                    python3 - "$1" "$2" <<PY
-import socket, sys
-h, ps = sys.argv[1], [int(x) for x in sys.argv[2].split(",")]
-for p in ps:
-    s = socket.socket()
-    s.settimeout(2)
-    rc = s.connect_ex((h, p))
-    st = "OPEN" if rc == 0 else "CLOSED"
-    print(f"{h}:{p} -> {st}")
-    s.close()
-PY
-                fi
-                read -rp "Tekan Enter..."
-            ' _ "$host" "$p_in"
-            ;;
-        "SSH Connect")
-            u=$(printf '%s' "$USER" | fuzzel --dmenu --prompt="SSH User ❯ " --width=32 --lines=1 || true)
-            [ -z "$u" ] && exit 0
-            exec footclient --app-id=tui-app --title="SSH: $u@$host" -e ssh "${u}@${host}"
-            ;;
-    esac
-else
-    act=$(printf 'Analisis Teks/Error dengan AI (ai-ask --clip)\nScan QR Code di Layar (qr-bridge --scan)\nKirim ke HP via QR Code (qr-bridge)\nSimpan ke Quick-Note\nBuat Pinned Toast Note\nTerjemahkan / Lookup' | fuzzel --dmenu --prompt="Teks Action ❯ " --width=48 --lines=6 || true)
-    case "$act" in
-        "Analisis Teks/Error dengan AI"*)
-            exec /home/yusrTix/.local/bin/ai-ask --clip
-            ;;
-        "Scan QR Code di Layar"*)
-            exec /home/yusrTix/.local/bin/qr-bridge --scan
-            ;;
-        "Kirim ke HP via QR Code"*)
-            exec /home/yusrTix/.local/bin/qr-bridge
-            ;;
-        "Simpan ke Quick-Note")
-            mkdir -p "$HOME/Notes"
-            printf '\n- [%s] %s\n' "$(date +%H:%M)" "$clip" >> "$HOME/Notes/$(date +%Y-%m-%d).md"
-            notify-send -r 988 -t 2500 "Quick-Note" "Teks disimpan ke catatan hari ini"
-            ;;
-        "Buat Pinned Toast Note")
-            notify-send -u critical -t 0 -a "Pinned Note" "Catatan Tersemat" "$clip"
-            ;;
-        "Terjemahkan / Lookup")
-            exec /home/yusrTix/.local/bin/quick-lookup
-            ;;
-    esac
-fi
+sub fuzzel_pick {
+    my ($input, $prompt, $width, $lines) = @_;
+    my ($out_fh, $in_fh);
+    my $pid = eval { open2($out_fh, $in_fh, 'fuzzel', '--dmenu', "--prompt=$prompt", "--width=$width", "--lines=$lines") };
+    return '' unless $pid;
+    print {$in_fh} $input;
+    CORE::close $in_fh;
+    local $/;
+    my $sel = <$out_fh> // '';
+    CORE::close $out_fh;
+    waitpid($pid, 0);
+    chomp $sel;
+    return $sel;
+}
+
+sub spawn_detached {
+    my (@cmd) = @_;
+    my $pid = CORE::fork();
+    return unless defined $pid;
+    if ($pid == 0) {
+        setsid();
+        CORE::open STDIN, '<', '/dev/null';
+        CORE::open STDOUT, '>', '/dev/null';
+        CORE::open STDERR, '>', '/dev/null';
+        { CORE::exec { $cmd[0] } @cmd; }
+        POSIX::_exit(1);
+    }
+}
+
+my $clip = '';
+if (CORE::open my $pfh, '-|', 'wl-paste', '-n') {
+    local $/;
+    $clip = <$pfh> // '';
+    CORE::close $pfh;
+}
+$clip =~ s/^\s+|\s+$//g;
+
+if ($clip eq '') {
+    CORE::system('notify-send', '-r', '988', '-t', '2000', 'Smart Act', 'Clipboard kosong.');
+    exit 0;
+}
+
+if ($clip =~ m{^https?://}) {
+    my $act = fuzzel_pick("Putar Audio Latar (MPV)\nBuka di Browser\nSimpan ke Quick-Note\n", 'URL Action ❯ ', 40, 3);
+    if ($act eq 'Putar Audio Latar (MPV)') {
+        CORE::system('pkill', '-f', 'mpv-bg.sock');
+        CORE::unlink('/tmp/mpv-bg.sock') if -e '/tmp/mpv-bg.sock';
+        spawn_detached('mpv', '--no-video', '--ytdl=yes', '--input-ipc-server=/tmp/mpv-bg.sock', $clip);
+        CORE::system('notify-send', '-r', '997', '-t', '3000', 'BG Audio', 'Memutar URL di latar belakang...');
+    } elsif ($act eq 'Buka di Browser') {
+        spawn_detached('xdg-open', $clip);
+    } elsif ($act eq 'Simpan ke Quick-Note') {
+        make_path("$home/Notes") unless -d "$home/Notes";
+        my $f = "$home/Notes/" . strftime('%Y-%m-%d', localtime) . '.md';
+        open my $fh, '>>', $f;
+        print {$fh} "\n- [" . strftime('%H:%M', localtime) . "] $clip\n";
+        close $fh;
+        CORE::system('notify-send', '-r', '988', '-t', '2500', 'Quick-Note', 'URL disimpan ke catatan hari ini');
+    }
+} elsif (-d $clip) {
+    CORE::exec 'footclient', '--app-id=tui-yazi', '-e', 'yazi', $clip;
+} elsif (-f $clip) {
+    CORE::exec 'footclient', '--app-id=tui-micro', '-e', 'micro', $clip;
+} elsif ($clip =~ /^(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?$/ || ($clip =~ /^[A-Za-z0-9._-]+(?::\d+)?$/ && $clip =~ /\./)) {
+    my ($host, $port) = split /:/, $clip, 2;
+    $port ||= '3389';
+    my $act = fuzzel_pick("RDP Connect (rdp-winpro)\nPing Host\nPort Check\nSSH Connect\n", "Host ($clip) ❯ ", 40, 4);
+    if ($act eq 'RDP Connect (rdp-winpro)') {
+        $ENV{RDP_HOST} = $host;
+        $ENV{RDP_PORT} = $port;
+        my $bin = "$home/.local/bin/rdp-winpro";
+        CORE::exec { $bin } $bin, '--prompt';
+    } elsif ($act eq 'Ping Host') {
+        CORE::exec 'footclient', '--app-id=tui-ping', "--title=Ping: $host", '-e', 'sh', '-c',
+            'if command -v gping >/dev/null 2>&1; then exec gping "$1"; elif command -v trip >/dev/null 2>&1; then exec trip "$1"; else ping -c 10 "$1"; printf "\nTekan Enter..."; read -r _; fi',
+            '_', $host;
+    } elsif ($act eq 'Port Check') {
+        my $p_in = fuzzel_pick($port, 'Port (atau daftar koma) ❯ ', 36, 1);
+        exit 0 if $p_in eq '';
+        my $perl_code = 'use IO::Socket::INET; my ($h,$ps)=@ARGV; for my $p (split /,/, $ps){ next unless $p=~/^\d+$/; my $s=IO::Socket::INET->new(PeerAddr=>$h, PeerPort=>$p, Proto=>"tcp", Timeout=>2); print "$h:$p -> ".($s?"OPEN":"CLOSED")."\n"; close $s if $s; } print "Tekan Enter..."; <STDIN>;';
+        CORE::exec 'footclient', '--app-id=tui-app', "--title=Port Check: $host", '-e', 'perl', '-e', $perl_code, $host, $p_in;
+    } elsif ($act eq 'SSH Connect') {
+        my $u = fuzzel_pick(($ENV{USER} // 'yusrTix'), 'SSH User ❯ ', 32, 1);
+        exit 0 if $u eq '';
+        CORE::exec 'footclient', '--app-id=tui-app', "--title=SSH: $u\@$host", '-e', 'ssh', "$u\@$host";
+    }
+} else {
+    my $opts = join("\n",
+        'Analisis Teks/Error dengan AI (ai-ask --clip)',
+        'Scan QR Code di Layar (qr-bridge --scan)',
+        'Kirim ke HP via QR Code (qr-bridge)',
+        'Simpan ke Quick-Note',
+        'Buat Pinned Toast Note',
+        'Terjemahkan / Lookup',
+    ) . "\n";
+    my $act = fuzzel_pick($opts, 'Teks Action ❯ ', 48, 6);
+    if ($act =~ /^Analisis Teks\/Error dengan AI/) {
+        my $bin = "$home/.local/bin/ai-ask";
+        CORE::exec { $bin } $bin, '--clip';
+    } elsif ($act =~ /^Scan QR Code di Layar/) {
+        my $bin = "$home/.local/bin/qr-bridge";
+        CORE::exec { $bin } $bin, '--scan';
+    } elsif ($act =~ /^Kirim ke HP via QR Code/) {
+        my $bin = "$home/.local/bin/qr-bridge";
+        CORE::exec { $bin } $bin;
+    } elsif ($act eq 'Simpan ke Quick-Note') {
+        make_path("$home/Notes") unless -d "$home/Notes";
+        my $f = "$home/Notes/" . strftime('%Y-%m-%d', localtime) . '.md';
+        open my $fh, '>>', $f;
+        print {$fh} "\n- [" . strftime('%H:%M', localtime) . "] $clip\n";
+        close $fh;
+        CORE::system('notify-send', '-r', '988', '-t', '2500', 'Quick-Note', 'Teks disimpan ke catatan hari ini');
+    } elsif ($act eq 'Buat Pinned Toast Note') {
+        CORE::system('notify-send', '-u', 'critical', '-t', '0', '-a', 'Pinned Note', 'Catatan Tersemat', $clip);
+    } elsif ($act eq 'Terjemahkan / Lookup') {
+        my $bin = "$home/.local/bin/quick-lookup";
+        CORE::exec { $bin } $bin;
+    }
+}

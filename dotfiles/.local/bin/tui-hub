@@ -1,194 +1,199 @@
-#!/bin/sh
-menu="1. Network Live Monitor (Bandwhich/Nethogs/SS)
-2. Latency & Route Graph (Trippy/Gping/Ping)
-3. Disk Usage Analyzer (Dust/NCDU/DU)
-4. Quick File Send/Receive (Croc/Wormhole/HTTP)
-5. IT Runbook & Knowledge Base (ZK/NB/Notes)
-6. Background Audio / YT Music (MPV)
-7. Remote Desktop RDP (Wayland + Keyring)
-8. IT Quick-Tools (Net Diag, WoL, Snippets)
-9. Text Editor (Micro)
-10. File Manager (Yazi)
-11. System & Task Monitor (Bottom)
-12. Git Manager (Lazygit)
-13. Wi-Fi & Jaringan (NMTUI)
-14. Bluetooth Manager (BlueTUI)
-15. Audio Mixer (NCPAMIXER)
-16. Clean System (Hapus Paket Mubazir)
-17. AI Chat (tgpt -i)
-18. AI Doctor (System & Log)"
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use autodie;
+use IPC::Open2;
+use JSON::PP qw(decode_json);
+use POSIX qw(setsid);
+use Socket qw(AF_UNIX SOCK_STREAM pack_sockaddr_un);
 
-choice=$(printf '%s\n' "$menu" | fuzzel --dmenu --prompt="TUI Ecosystem ❯ " --width=54 --lines=12)
-[ -z "$choice" ] && exit 0
+my $home = $ENV{HOME} // '/home/yusrTix';
+my $tr   = "$home/.local/bin/toggle-run";
 
-case "$choice" in
-    "1."*)
-        exec /home/yusrTix/.local/bin/toggle-run win tui-netmon footclient --app-id=tui-netmon --title="Network Live Monitor" -e sh -c '
-            if command -v bandwhich >/dev/null 2>&1; then
-                exec sudo bandwhich
-            elif command -v nethogs >/dev/null 2>&1; then
-                exec sudo nethogs
-            else
-                exec watch -n 1 ss -tunap
-            fi
-        '
-        ;;
-    "2."*)
-        clip=$(wl-paste -n 2>/dev/null | tr -d "\r\n")
-        case "$clip" in
-            *[!A-Za-z0-9.:_-]*|"") def="1.1.1.1" ;;
-            *) def="${clip%%:*}" ;;
-        esac
-        target=$(printf '%s' "$def" | fuzzel --dmenu --prompt="Target Ping/Route ❯ " --width=42 --lines=1)
-        [ -z "$target" ] && exit 0
-        exec /home/yusrTix/.local/bin/toggle-run win tui-ping footclient --app-id=tui-ping --title="Latency: $target" -e sh -c '
-            if command -v trip >/dev/null 2>&1; then
-                exec trip "$1"
-            elif command -v gping >/dev/null 2>&1; then
-                exec gping "$1"
-            elif command -v mtr >/dev/null 2>&1; then
-                exec mtr "$1"
-            else
-                ping -c 10 "$1"
-                echo ""
-                tracepath -n "$1"
-                echo ""
-                printf "Tekan Enter untuk menutup..."
-                read -r _
-            fi
-        ' _ "$target"
-        ;;
-    "3."*)
-        dir=$(printf '%s' "$HOME" | fuzzel --dmenu --prompt="Analisis Disk Direktori ❯ " --width=48 --lines=1)
-        [ -z "$dir" ] && exit 0
-        exec /home/yusrTix/.local/bin/toggle-run win tui-disk footclient --app-id=tui-disk --title="Disk Usage: $dir" -e sh -c '
-            if command -v dust >/dev/null 2>&1; then
-                dust "$1"
-                printf "\nTekan Enter untuk menutup..."
-                read -r _
-            elif command -v ncdu >/dev/null 2>&1; then
-                exec ncdu "$1"
-            else
-                du -h -d 1 "$1" 2>/dev/null | sort -hr
-                printf "\nTekan Enter untuk menutup..."
-                read -r _
-            fi
-        ' _ "$dir"
-        ;;
-    "4."*)
-        act=$(printf 'Kirim File\nTerima File' | fuzzel --dmenu --prompt="File Share ❯ " --width=32 --lines=2)
-        case "$act" in
-            "Kirim File")
-                rel=$(fd . "$HOME" --type f --exclude .git --exclude .cache --exclude .config --exclude .local --exclude node_modules | sed "s|^$HOME/||" | fuzzel --dmenu --prompt="Pilih File Kirim ❯ " --width=60 --lines=12)
-                [ -z "$rel" ] && exit 0
-                fpath="$HOME/$rel"
-                exec /home/yusrTix/.local/bin/toggle-run win tui-share footclient --app-id=tui-share --title="File Send" -e sh -c '
-                    f="$1"
-                    if command -v croc >/dev/null 2>&1; then
-                        code="share-$(date +%M%S)-$$"
-                        printf "%s" "$code" | wl-copy
-                        notify-send -r 996 -t 4000 "Croc Share" "Kode disalin ke clipboard: $code"
-                        croc send --code "$code" "$f"
-                    elif command -v wormhole >/dev/null 2>&1; then
-                        wormhole send "$f"
-                    else
-                        ip4=$(ip -4 route get 1.1.1.1 2>/dev/null | awk "{for(i=1;i<=NF;i++) if(\$i==\"src\"){print \$(i+1); exit}}")
-                        bdir=$(dirname "$f")
-                        bname=$(basename "$f")
-                        url="http://${ip4:-127.0.0.1}:8765/${bname}"
-                        printf "%s" "$url" | wl-copy
-                        notify-send -r 996 -t 5000 "HTTP Share Aktif" "URL disalin: $url"
-                        echo "Sharing: $url"
-                        cd "$bdir" && python3 -m http.server 8765
-                    fi
-                    printf "\nTekan Enter untuk menutup..."
-                    read -r _
-                ' _ "$fpath"
-                ;;
-            "Terima File")
-                code=$(printf '' | fuzzel --dmenu --prompt="Kode Terima (Croc/Wormhole) ❯ " --width=44 --lines=0)
-                [ -z "$code" ] && exit 0
-                exec /home/yusrTix/.local/bin/toggle-run win tui-share footclient --app-id=tui-share --title="File Receive" -e sh -c '
-                    mkdir -p "$HOME/Downloads" && cd "$HOME/Downloads"
-                    if command -v croc >/dev/null 2>&1; then
-                        CROC_SECRET="$1" croc --yes
-                    elif command -v wormhole >/dev/null 2>&1; then
-                        wormhole receive "$1"
-                    else
-                        echo "Error: croc / magic-wormhole belum terpasang."
-                    fi
-                    printf "\nTekan Enter untuk menutup..."
-                    read -r _
-                ' _ "$code"
-                ;;
-        esac
-        ;;
-    "5."*)
-        exec /home/yusrTix/.local/bin/toggle-run win tui-kb footclient --app-id=tui-kb --title="IT Runbook & Notes" -e sh -c '
-            mkdir -p "$HOME/Notes/runbooks"
-            cd "$HOME/Notes"
-            if command -v zk >/dev/null 2>&1; then
-                exec zk edit -i
-            elif command -v nb >/dev/null 2>&1; then
-                exec nb
-            elif command -v fzf >/dev/null 2>&1; then
-                sel=$(fd -e md . "$HOME/Notes" | fzf)
-                [ -n "$sel" ] && exec micro "$sel"
-            else
-                exec yazi "$HOME/Notes"
-            fi
-        '
-        ;;
-    "6."*)
-        sock="/tmp/mpv-bg.sock"
-        mact=$(printf 'Play / Load URL (Clipboard / Input)\nToggle Play / Pause\nStatus Track Aktif\nStop Audio' | fuzzel --dmenu --prompt="BG Audio (MPV) ❯ " --width=44 --lines=4)
-        case "$mact" in
-            "Play / Load URL"*)
-                clip=$(wl-paste -n 2>/dev/null | tr -d '\r\n')
-                case "$clip" in
-                    http*) def="$clip" ;;
-                    *) def="" ;;
-                esac
-                url=$(printf '%s' "$def" | fuzzel --dmenu --prompt="URL Audio / YouTube ❯ " --width=64 --lines=1)
-                [ -z "$url" ] && exit 0
-                pkill -f "mpv-bg.sock" 2>/dev/null || true
-                rm -f "$sock"
-                setsid -f mpv --no-video --ytdl=yes --input-ipc-server="$sock" "$url" >/dev/null 2>&1
-                notify-send -r 997 -t 3000 "BG Audio" "Memutar di latar belakang..."
-                ;;
-            "Toggle Play / Pause")
-                if [ -S "$sock" ]; then
-                    python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(b"{\"command\":[\"cycle\",\"pause\"]}\n"); s.close()' "$sock" 2>/dev/null
-                    notify-send -r 997 -t 2000 "BG Audio" "Play / Pause ditoggle"
-                else
-                    notify-send -r 997 -t 2000 "BG Audio" "Tidak ada audio aktif"
-                fi
-                ;;
-            "Status Track Aktif")
-                if [ -S "$sock" ]; then
-                    title=$(python3 -c 'import socket,json,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(b"{\"command\":[\"get_property\",\"media-title\"]}\n"); d=json.loads(s.recv(4096).decode().splitlines()[0]); print(d.get("data","Unknown")); s.close()' "$sock" 2>/dev/null)
-                    notify-send -r 997 -t 3500 "BG Audio Aktif" "${title:-Playing}"
-                else
-                    notify-send -r 997 -t 2000 "BG Audio" "Tidak ada audio aktif"
-                fi
-                ;;
-            "Stop Audio")
-                pkill -f "mpv-bg.sock" 2>/dev/null || true
-                rm -f "$sock"
-                notify-send -r 997 -t 2000 "BG Audio" "Dihentikan"
-                ;;
-        esac
-        ;;
-    "7."*) exec /home/yusrTix/.local/bin/rdp-winpro --pick ;;
-    "8."*) exec /home/yusrTix/.local/bin/net-diag ;;
-    "9."*) exec /home/yusrTix/.local/bin/toggle-run win tui-micro footclient --app-id=tui-micro --title="Micro Editor" -e micro ;;
-    "10."*) exec /home/yusrTix/.local/bin/toggle-run win tui-yazi footclient --app-id=tui-yazi --title="File Manager" -e yazi ;;
-    "11."*) exec /home/yusrTix/.local/bin/toggle-run win taskmgr footclient --app-id=taskmgr --title="Task Manager" -e btm ;;
-    "12."*) exec /home/yusrTix/.local/bin/toggle-run win tui-git footclient --app-id=tui-git --title="Lazygit" -e lazygit ;;
-    "13."*) exec /home/yusrTix/.local/bin/toggle-run win tui-small footclient --app-id=tui-small --title="Network Manager" -e nmtui ;;
-    "14."*) exec /home/yusrTix/.local/bin/toggle-run win tui-small footclient --app-id=tui-small --title="Bluetooth" -e bluetui ;;
-    "15."*) exec /home/yusrTix/.local/bin/toggle-run win tui-small footclient --app-id=tui-small --title="Audio Settings" -e ncpamixer ;;
-    "16."*) exec /home/yusrTix/.local/bin/toggle-run win tui-small footclient --app-id=tui-small --title="Clean System" -e /home/yusrTix/.local/bin/clean-system ;;
-    "17."*) exec /home/yusrTix/.local/bin/toggle-run win tui-ai /home/yusrTix/.local/bin/ai-ask --chat ;;
-    "18."*) exec /home/yusrTix/.local/bin/toggle-run win tui-ai /home/yusrTix/.local/bin/ai-doctor ;;
-esac
+sub fuzzel_pick {
+    my ($input, $prompt, $width, $lines) = @_;
+    my ($out_fh, $in_fh);
+    my $pid = eval { open2($out_fh, $in_fh, 'fuzzel', '--dmenu', "--prompt=$prompt", "--width=$width", "--lines=$lines") };
+    return '' unless $pid;
+    print {$in_fh} $input;
+    CORE::close $in_fh;
+    local $/;
+    my $sel = <$out_fh> // '';
+    CORE::close $out_fh;
+    waitpid($pid, 0);
+    chomp $sel;
+    return $sel;
+}
+
+sub spawn_detached {
+    my (@cmd) = @_;
+    my $pid = CORE::fork();
+    return unless defined $pid;
+    if ($pid == 0) {
+        setsid();
+        CORE::open STDIN, '<', '/dev/null';
+        CORE::open STDOUT, '>', '/dev/null';
+        CORE::open STDERR, '>', '/dev/null';
+        { CORE::exec { $cmd[0] } @cmd; }
+        POSIX::_exit(1);
+    }
+}
+
+sub mpv_ipc_query {
+    my ($sock_path, $payload) = @_;
+    my $ok = eval {
+        socket(my $s, AF_UNIX, SOCK_STREAM, 0);
+        connect($s, pack_sockaddr_un($sock_path));
+        send($s, "$payload\n", 0);
+        my $buf = '';
+        recv($s, $buf, 4096, 0);
+        CORE::close $s;
+        $buf;
+    };
+    return $ok // '';
+}
+
+my $menu = join("\n",
+    '1. Network Live Monitor (Bandwhich/Nethogs/SS)',
+    '2. Latency & Route Graph (Trippy/Gping/Ping)',
+    '3. Disk Usage Analyzer (Dust/NCDU/DU)',
+    '4. Quick File Send/Receive (Croc/Wormhole/HTTP)',
+    '5. IT Runbook & Knowledge Base (ZK/NB/Notes)',
+    '6. Background Audio / YT Music (MPV)',
+    '7. Remote Desktop RDP (Wayland + Keyring)',
+    '8. IT Quick-Tools (Net Diag, WoL, Snippets)',
+    '9. Text Editor (Micro)',
+    '10. File Manager (Yazi)',
+    '11. System & Task Monitor (Bottom)',
+    '12. Git Manager (Lazygit)',
+    '13. Wi-Fi & Jaringan (NMTUI)',
+    '14. Bluetooth Manager (BlueTUI)',
+    '15. Audio Mixer (NCPAMIXER)',
+    '16. Clean System (Hapus Paket Mubazir)',
+    '17. AI Chat (tgpt -i)',
+    '18. AI Doctor (System & Log)',
+) . "\n";
+
+my $choice = fuzzel_pick($menu, 'TUI Ecosystem ❯ ', 54, 12);
+exit 0 if $choice eq '';
+
+if ($choice =~ /^1\./) {
+    CORE::exec { $tr } $tr, 'win', 'tui-netmon', 'footclient', '--app-id=tui-netmon', '--title=Network Live Monitor', '-e', 'sh', '-c',
+        'if command -v bandwhich >/dev/null 2>&1; then exec sudo bandwhich; elif command -v nethogs >/dev/null 2>&1; then exec sudo nethogs; else exec watch -n 1 ss -tunap; fi';
+} elsif ($choice =~ /^2\./) {
+    my $clip = '';
+    if (CORE::open my $pfh, '-|', 'wl-paste', '-n') {
+        local $/;
+        $clip = <$pfh> // '';
+        CORE::close $pfh;
+    }
+    $clip =~ s/[\r\n]//g;
+    my $def = ($clip ne '' && $clip !~ /[^A-Za-z0-9.:_-]/) ? do { (my $x = $clip) =~ s/:.*$//; $x } : '1.1.1.1';
+    my $target = fuzzel_pick($def, 'Target Ping/Route ❯ ', 42, 1);
+    exit 0 if $target eq '';
+    CORE::exec { $tr } $tr, 'win', 'tui-ping', 'footclient', '--app-id=tui-ping', "--title=Latency: $target", '-e', 'sh', '-c',
+        'if command -v trip >/dev/null 2>&1; then exec trip "$1"; elif command -v gping >/dev/null 2>&1; then exec gping "$1"; elif command -v mtr >/dev/null 2>&1; then exec mtr "$1"; else ping -c 10 "$1"; echo ""; tracepath -n "$1"; echo ""; printf "Tekan Enter untuk menutup..."; read -r _; fi',
+        '_', $target;
+} elsif ($choice =~ /^3\./) {
+    my $dir = fuzzel_pick($home, 'Analisis Disk Direktori ❯ ', 48, 1);
+    exit 0 if $dir eq '';
+    CORE::exec { $tr } $tr, 'win', 'tui-disk', 'footclient', '--app-id=tui-disk', "--title=Disk Usage: $dir", '-e', 'sh', '-c',
+        'if command -v dust >/dev/null 2>&1; then dust "$1"; printf "\nTekan Enter untuk menutup..."; read -r _; elif command -v ncdu >/dev/null 2>&1; then exec ncdu "$1"; else du -h -d 1 "$1" 2>/dev/null | sort -hr; printf "\nTekan Enter untuk menutup..."; read -r _; fi',
+        '_', $dir;
+} elsif ($choice =~ /^4\./) {
+    my $act = fuzzel_pick("Kirim File\nTerima File\n", 'File Share ❯ ', 32, 2);
+    if ($act eq 'Kirim File') {
+        my $list = '';
+        if (CORE::open my $ffh, '-|', 'fd', '.', $home, '--type', 'f', '--exclude', '.git', '--exclude', '.cache', '--exclude', '.config', '--exclude', '.local', '--exclude', 'node_modules') {
+            while (<$ffh>) {
+                s{^\Q$home/\E}{};
+                $list .= $_;
+            }
+            CORE::close $ffh;
+        }
+        my $rel = fuzzel_pick($list, 'Pilih File Kirim ❯ ', 60, 12);
+        exit 0 if $rel eq '';
+        my $fpath = "$home/$rel";
+        CORE::exec { $tr } $tr, 'win', 'tui-share', 'footclient', '--app-id=tui-share', '--title=File Send', '-e', 'sh', '-c',
+            'f="$1"; if command -v croc >/dev/null 2>&1; then code="share-$(date +%M%S)-$$"; printf "%s" "$code" | wl-copy; notify-send -r 996 -t 4000 "Croc Share" "Kode disalin ke clipboard: $code"; croc send --code "$code" "$f"; elif command -v wormhole >/dev/null 2>&1; then wormhole send "$f"; else ip4=$(ip -4 route get 1.1.1.1 2>/dev/null | awk "{for(i=1;i<=NF;i++) if(\$i==\"src\"){print \$(i+1); exit}}"); bdir=$(dirname "$f"); bname=$(basename "$f"); url="http://${ip4:-127.0.0.1}:8765/${bname}"; printf "%s" "$url" | wl-copy; notify-send -r 996 -t 5000 "HTTP Share Aktif" "URL disalin: $url"; echo "Sharing: $url"; cd "$bdir" && python3 -m http.server 8765; fi; printf "\nTekan Enter untuk menutup..."; read -r _',
+            '_', $fpath;
+    } elsif ($act eq 'Terima File') {
+        my $code = fuzzel_pick('', 'Kode Terima (Croc/Wormhole) ❯ ', 44, 0);
+        exit 0 if $code eq '';
+        CORE::exec { $tr } $tr, 'win', 'tui-share', 'footclient', '--app-id=tui-share', '--title=File Receive', '-e', 'sh', '-c',
+            'mkdir -p "$HOME/Downloads" && cd "$HOME/Downloads"; if command -v croc >/dev/null 2>&1; then CROC_SECRET="$1" croc --yes; elif command -v wormhole >/dev/null 2>&1; then wormhole receive "$1"; else echo "Error: croc / magic-wormhole belum terpasang."; fi; printf "\nTekan Enter untuk menutup..."; read -r _',
+            '_', $code;
+    }
+} elsif ($choice =~ /^5\./) {
+    CORE::exec { $tr } $tr, 'win', 'tui-kb', 'footclient', '--app-id=tui-kb', '--title=IT Runbook & Notes', '-e', 'sh', '-c',
+        'mkdir -p "$HOME/Notes/runbooks"; cd "$HOME/Notes"; if command -v zk >/dev/null 2>&1; then exec zk edit -i; elif command -v nb >/dev/null 2>&1; then exec nb; elif command -v fzf >/dev/null 2>&1; then sel=$(fd -e md . "$HOME/Notes" | fzf); [ -n "$sel" ] && exec micro "$sel"; else exec yazi "$HOME/Notes"; fi';
+} elsif ($choice =~ /^6\./) {
+    my $sock = '/tmp/mpv-bg.sock';
+    my $mact = fuzzel_pick("Play / Load URL (Clipboard / Input)\nToggle Play / Pause\nStatus Track Aktif\nStop Audio\n", 'BG Audio (MPV) ❯ ', 44, 4);
+    if ($mact =~ /^Play \/ Load URL/) {
+        my $clip = '';
+        if (CORE::open my $pfh, '-|', 'wl-paste', '-n') {
+            local $/;
+            $clip = <$pfh> // '';
+            CORE::close $pfh;
+        }
+        $clip =~ s/[\r\n]//g;
+        my $def = $clip =~ /^http/ ? $clip : '';
+        my $url = fuzzel_pick($def, 'URL Audio / YouTube ❯ ', 64, 1);
+        exit 0 if $url eq '';
+        CORE::system('pkill', '-f', 'mpv-bg.sock');
+        CORE::unlink($sock) if -e $sock;
+        spawn_detached('mpv', '--no-video', '--ytdl=yes', "--input-ipc-server=$sock", $url);
+        CORE::system('notify-send', '-r', '997', '-t', '3000', 'BG Audio', 'Memutar di latar belakang...');
+    } elsif ($mact eq 'Toggle Play / Pause') {
+        if (-S $sock) {
+            mpv_ipc_query($sock, '{"command":["cycle","pause"]}');
+            CORE::system('notify-send', '-r', '997', '-t', '2000', 'BG Audio', 'Play / Pause ditoggle');
+        } else {
+            CORE::system('notify-send', '-r', '997', '-t', '2000', 'BG Audio', 'Tidak ada audio aktif');
+        }
+    } elsif ($mact eq 'Status Track Aktif') {
+        if (-S $sock) {
+            my $raw   = mpv_ipc_query($sock, '{"command":["get_property","media-title"]}');
+            my $first = (split /\n/, $raw)[0] // '';
+            my $title = 'Playing';
+            eval {
+                my $obj = decode_json($first);
+                $title = $obj->{data} if defined $obj->{data} && $obj->{data} ne '';
+            };
+            CORE::system('notify-send', '-r', '997', '-t', '3500', 'BG Audio Aktif', $title);
+        } else {
+            CORE::system('notify-send', '-r', '997', '-t', '2000', 'BG Audio', 'Tidak ada audio aktif');
+        }
+    } elsif ($mact eq 'Stop Audio') {
+        CORE::system('pkill', '-f', 'mpv-bg.sock');
+        CORE::unlink($sock) if -e $sock;
+        CORE::system('notify-send', '-r', '997', '-t', '2000', 'BG Audio', 'Dihentikan');
+    }
+} elsif ($choice =~ /^7\./) {
+    my $bin = "$home/.local/bin/rdp-winpro";
+    CORE::exec { $bin } $bin, '--pick';
+} elsif ($choice =~ /^8\./) {
+    my $bin = "$home/.local/bin/net-diag";
+    CORE::exec { $bin } $bin;
+} elsif ($choice =~ /^9\./) {
+    CORE::exec { $tr } $tr, 'win', 'tui-micro', 'footclient', '--app-id=tui-micro', '--title=Micro Editor', '-e', 'micro';
+} elsif ($choice =~ /^10\./) {
+    CORE::exec { $tr } $tr, 'win', 'tui-yazi', 'footclient', '--app-id=tui-yazi', '--title=File Manager', '-e', 'yazi';
+} elsif ($choice =~ /^11\./) {
+    CORE::exec { $tr } $tr, 'win', 'taskmgr', 'footclient', '--app-id=taskmgr', '--title=Task Manager', '-e', 'btm';
+} elsif ($choice =~ /^12\./) {
+    CORE::exec { $tr } $tr, 'win', 'tui-git', 'footclient', '--app-id=tui-git', '--title=Lazygit', '-e', 'lazygit';
+} elsif ($choice =~ /^13\./) {
+    CORE::exec { $tr } $tr, 'win', 'tui-small', 'footclient', '--app-id=tui-small', '--title=Network Manager', '-e', 'nmtui';
+} elsif ($choice =~ /^14\./) {
+    CORE::exec { $tr } $tr, 'win', 'tui-small', 'footclient', '--app-id=tui-small', '--title=Bluetooth', '-e', 'bluetui';
+} elsif ($choice =~ /^15\./) {
+    CORE::exec { $tr } $tr, 'win', 'tui-small', 'footclient', '--app-id=tui-small', '--title=Audio Settings', '-e', 'ncpamixer';
+} elsif ($choice =~ /^16\./) {
+    CORE::exec { $tr } $tr, 'win', 'tui-small', 'footclient', '--app-id=tui-small', '--title=Clean System', '-e', "$home/.local/bin/clean-system";
+} elsif ($choice =~ /^17\./) {
+    CORE::exec { $tr } $tr, 'win', 'tui-ai', "$home/.local/bin/ai-ask", '--chat';
+} elsif ($choice =~ /^18\./) {
+    CORE::exec { $tr } $tr, 'win', 'tui-ai', "$home/.local/bin/ai-doctor";
+}

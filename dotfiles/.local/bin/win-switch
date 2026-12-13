@@ -1,13 +1,54 @@
-#!/bin/sh
-if command -v lswt >/dev/null 2>&1; then
-    list=$(lswt -t 2>/dev/null | awk 'NR>1 && NF>0 {print}')
-    [ -z "$list" ] && exit 0
-    lines=$(printf '%s\n' "$list" | wc -l)
-    [ "$lines" -gt 14 ] && lines=14
-    sel=$(printf '%s\n' "$list" | fuzzel --dmenu --prompt="Window Switcher ❯ " --width=68 --lines="$lines")
-    [ -z "$sel" ] && exit 0
-    app=${sel%% *}
-    wlrctl window focus "app_id:$app" 2>/dev/null || wlrctl window focus "title:$sel" 2>/dev/null
-else
-    wtype -M alt -k Tab -m alt
-fi
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use autodie;
+
+my $has_lswt = 0;
+for my $dir (split /:/, ($ENV{PATH} // '')) {
+    if (-x "$dir/lswt") {
+        $has_lswt = 1;
+        last;
+    }
+}
+
+if (!$has_lswt) {
+    exec 'wtype', '-M', 'alt', '-k', 'Tab', '-m', 'alt';
+}
+
+my @lines;
+{
+    CORE::open my $fh, '-|', 'lswt', '-t' or exit 0;
+    my $row = 0;
+    while (<$fh>) {
+        $row++;
+        next if $row == 1;
+        chomp;
+        push @lines, $_ if /\S/;
+    }
+    CORE::close $fh;
+}
+
+exit 0 unless @lines;
+my $cnt = @lines > 14 ? 14 : scalar(@lines);
+
+my $sel = '';
+{
+    my $pid = CORE::open my $out, '-|';
+    exit 0 unless defined $pid;
+    if ($pid == 0) {
+        CORE::open my $in, '|-', 'fuzzel', '--dmenu', '--prompt=Window Switcher ❯ ', '--width=68', "--lines=$cnt"
+            or exit 1;
+        print {$in} join("\n", @lines) . "\n";
+        CORE::close $in;
+        exit 0;
+    }
+    local $/;
+    $sel = <$out> // '';
+    CORE::close $out;
+    chomp $sel;
+}
+
+exit 0 if $sel eq '';
+my ($app) = split /\s+/, $sel, 2;
+my $rc = CORE::system('wlrctl', 'window', 'focus', "app_id:$app");
+CORE::system('wlrctl', 'window', 'focus', "title:$sel") if $rc != 0;

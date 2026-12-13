@@ -1,49 +1,127 @@
-#!/bin/sh
-mode="$1"
-if [ -z "$mode" ]; then
-    mode=$(printf "it\ndoctor\nclip\ncalc\nfind\npower" | fuzzel --dmenu --prompt="System Menu ❯ " --lines=6 --width=25)
-    [ -z "$mode" ] && exit 0
-fi
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use autodie;
+use File::Find;
+use IPC::Open2;
 
-case "$mode" in
-    it|net)
-        exec /home/yusrTix/.local/bin/net-diag
-        ;;
-    doctor)
-        exec /home/yusrTix/.local/bin/ai-doctor
-        ;;
-    power)
-        choice=$(printf "Lock Screen\nSuspend (Sleep)\nLogout\nReboot\nShutdown" | fuzzel --dmenu --prompt="Power ❯ " --lines=5 --width=25)
-        case "$choice" in
-            "Lock Screen") gtklock -d ;;
-            "Suspend (Sleep)") gtklock -d && loginctl suspend ;;
-            "Logout") labwc --exit ;;
-            "Reboot") loginctl reboot ;;
-            "Shutdown") loginctl poweroff ;;
-        esac
-        ;;
-    clip)
-        exec /home/yusrTix/.local/bin/clip-pick
-        ;;
-    calc)
-        exp=$(printf "" | fuzzel --dmenu --prompt="Hitung ❯ " --lines=0 --width=35)
-        [ -z "$exp" ] && exit 0
-        if command -v qalc >/dev/null 2>&1; then
-            res=$(qalc -t "$exp" 2>/dev/null)
-        else
-            res=$(echo "scale=2; $exp" | bc -l 2>/dev/null)
-        fi
-        if [ -n "$res" ]; then
-            printf '%s' "$res" | wl-copy
-            notify-send -r 995 -t 4000 "Hasil: $res" "Rumus: $exp (Disalin)"
-        fi
-        ;;
-    find)
-        file=$(fd . "$HOME" --hidden \
-            --exclude .git --exclude .cache --exclude .local --exclude .config \
-            --exclude .npm --exclude .cargo --exclude .dotnet --exclude .gemini \
-            --exclude .antigravity-ide --exclude .steam --exclude .vscode --exclude .var \
-            --exclude node_modules | sed "s|^$HOME/||" | fuzzel --dmenu --prompt="Cari File ❯ " --width=55 --lines=12)
-        [ -n "$file" ] && xdg-open "$HOME/$file"
-        ;;
-esac
+my $home = $ENV{HOME} // '/home/yusrTix';
+my $mode = $ARGV[0] // '';
+
+sub has_bin {
+    my ($name) = @_;
+    for my $d (split /:/, ($ENV{PATH} // '')) {
+        return 1 if -x "$d/$name";
+    }
+    return 0;
+}
+
+sub fuzzel_pick {
+    my ($input, $prompt, $width, $lines) = @_;
+    my ($out_fh, $in_fh);
+    my $pid = eval { open2($out_fh, $in_fh, 'fuzzel', '--dmenu', "--prompt=$prompt", "--width=$width", "--lines=$lines") };
+    return '' unless $pid;
+    print {$in_fh} $input;
+    CORE::close $in_fh;
+    local $/;
+    my $sel = <$out_fh> // '';
+    CORE::close $out_fh;
+    waitpid($pid, 0);
+    chomp $sel;
+    return $sel;
+}
+
+if ($mode eq '') {
+    $mode = fuzzel_pick("it\ndoctor\nclip\ncalc\nfind\npower\n", 'System Menu ❯ ', 25, 6);
+    exit 0 if $mode eq '';
+}
+
+if ($mode eq 'it' || $mode eq 'net') {
+    my $bin = "$home/.local/bin/net-diag";
+    CORE::exec { $bin } $bin;
+} elsif ($mode eq 'doctor') {
+    my $bin = "$home/.local/bin/ai-doctor";
+    CORE::exec { $bin } $bin;
+} elsif ($mode eq 'power') {
+    my $choice = fuzzel_pick("Lock Screen\nSuspend (Sleep)\nLogout\nReboot\nShutdown\n", 'Power ❯ ', 25, 5);
+    if ($choice eq 'Lock Screen') {
+        system('gtklock', '-d');
+    } elsif ($choice eq 'Suspend (Sleep)') {
+        system('gtklock', '-d') == 0 && system('loginctl', 'suspend');
+    } elsif ($choice eq 'Logout') {
+        system('labwc', '--exit');
+    } elsif ($choice eq 'Reboot') {
+        system('loginctl', 'reboot');
+    } elsif ($choice eq 'Shutdown') {
+        system('loginctl', 'poweroff');
+    }
+} elsif ($mode eq 'clip') {
+    my $bin = "$home/.local/bin/clip-pick";
+    CORE::exec { $bin } $bin;
+} elsif ($mode eq 'calc') {
+    my $exp = fuzzel_pick('', 'Hitung ❯ ', 35, 0);
+    exit 0 if $exp eq '';
+    my $res = '';
+    if (has_bin('qalc')) {
+        if (CORE::open my $fh, '-|', 'qalc', '-t', $exp) {
+            local $/;
+            $res = <$fh> // '';
+            CORE::close $fh;
+        }
+    } else {
+        my ($out_fh, $in_fh);
+        my $pid = eval { open2($out_fh, $in_fh, 'bc', '-l') };
+        if ($pid) {
+            print {$in_fh} "scale=2; $exp\n";
+            CORE::close $in_fh;
+            local $/;
+            $res = <$out_fh> // '';
+            CORE::close $out_fh;
+            waitpid($pid, 0);
+        }
+    }
+    chomp $res;
+    if ($res ne '') {
+        {
+            if (CORE::open my $wfh, '|-', 'wl-copy') {
+                print {$wfh} $res;
+                CORE::close $wfh;
+            }
+        }
+        system('notify-send', '-r', '995', '-t', '4000', "Hasil: $res", "Rumus: $exp (Disalin)");
+    }
+} elsif ($mode eq 'find') {
+    my $list = '';
+    if (has_bin('fd')) {
+        if (CORE::open my $fh, '-|', 'fd', '.', $home, '--hidden',
+            '--exclude', '.git', '--exclude', '.cache', '--exclude', '.local', '--exclude', '.config',
+            '--exclude', '.npm', '--exclude', '.cargo', '--exclude', '.dotnet', '--exclude', '.gemini',
+            '--exclude', '.antigravity-ide', '--exclude', '.steam', '--exclude', '.vscode', '--exclude', '.var',
+            '--exclude', 'node_modules') {
+            while (<$fh>) {
+                s{^\Q$home/\E}{};
+                $list .= $_;
+            }
+            CORE::close $fh;
+        }
+    } else {
+        my %skip = map { $_ => 1 } qw(.git .cache .local .config .npm .cargo .dotnet .gemini .antigravity-ide .steam .vscode .var node_modules);
+        find({
+            wanted => sub {
+                my $name = $_;
+                if (-d $File::Find::name && $skip{$name}) {
+                    $File::Find::prune = 1;
+                    return;
+                }
+                my $p = $File::Find::name;
+                $p =~ s{^\Q$home/\E}{};
+                $list .= "$p\n" if $p ne '';
+            },
+            no_chdir => 1,
+        }, $home);
+    }
+    my $file = fuzzel_pick($list, 'Cari File ❯ ', 55, 12);
+    if ($file ne '') {
+        CORE::exec 'xdg-open', "$home/$file";
+    }
+}

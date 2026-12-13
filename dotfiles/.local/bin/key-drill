@@ -9,6 +9,7 @@ import os
 import random
 import select
 import shutil
+import subprocess
 import sys
 import termios
 import time
@@ -64,8 +65,8 @@ def load_keychords(path: Path) -> tuple[dict[str, str], list[dict[str, str]]]:
     return groups, chords
 
 
-def load_rc_summary(path: Path) -> list[tuple[str, str]]:
-    """Parse top-level keybinds from labwc rc.xml for quick reference."""
+def load_rc_summary(path: Path) -> list[tuple[str, str, str]]:
+    """Parse top-level keybinds from labwc rc.xml as (pretty_key, desc, exec_cmd)."""
     if not path.is_file():
         return []
     try:
@@ -77,7 +78,7 @@ def load_rc_summary(path: Path) -> list[tuple[str, str]]:
     if kb is None:
         return []
 
-    rows: list[tuple[str, str]] = []
+    rows: list[tuple[str, str, str]] = []
     for node in kb.findall("keybind"):
         key = node.attrib.get("key", "")
         if not key:
@@ -91,16 +92,20 @@ def load_rc_summary(path: Path) -> list[tuple[str, str]]:
         )
         act = node.find("action")
         desc = ""
+        exec_cmd = ""
         if act is not None:
             aname = act.attrib.get("name", "")
             if aname == "Execute":
-                cmd = act.attrib.get("command", "")
-                cmd = cmd.replace("/home/yusrTix/.local/bin/", "")
-                desc = cmd
+                raw_cmd = act.attrib.get("command", "")
+                exec_cmd = raw_cmd
+                desc = short_cmd(raw_cmd)
+            elif aname == "Reconfigure":
+                desc = "Reload labwc config"
+                exec_cmd = "labwc --reconfigure"
             else:
                 extra = act.attrib.get("to") or act.attrib.get("direction") or ""
                 desc = f"{aname} {extra}".strip()
-        rows.append((pretty, desc))
+        rows.append((pretty, desc, exec_cmd))
     return rows
 
 
@@ -110,7 +115,6 @@ def default_stats() -> dict[str, Any]:
         "sessions": 0,
         "best_streak": 0,
         "best_speedrun_streak": 0,
-        "best_speedrun_avg_ms": 0,
         "chords": {},
     }
 
@@ -158,6 +162,35 @@ def get_chord_stat(stats: dict[str, Any], seq: str) -> dict[str, Any]:
     return rec
 
 
+def is_mastered(rec: dict[str, Any] | None) -> bool:
+    """Return True if a chord has >=2 attempts and >=80% accuracy."""
+    if not rec:
+        return False
+    att = rec.get("attempts", 0)
+    cor = rec.get("correct", 0)
+    return cor >= 2 and att > 0 and (cor / att) >= 0.8
+
+
+def mastery_level(mastered: int, total: int) -> str:
+    """Return proficiency tier name based on mastered percentage."""
+    pct = (mastered / max(1, total)) * 100.0
+    if pct >= 85:
+        return "Master"
+    if pct >= 60:
+        return "Tactician"
+    if pct >= 35:
+        return "Flow"
+    if pct >= 15:
+        return "Apprentice"
+    return "Novice"
+
+
+def mastery_bar(pct: float, width: int = 8) -> str:
+    """Render compact ASCII progress bar."""
+    filled = max(0, min(width, int(round((pct / 100.0) * width))))
+    return f"[{GREEN}{'#' * filled}{DIM}{'-' * (width - filled)}{RESET}]"
+
+
 def weakness_score(seq: str, stats: dict[str, Any], now_ts: float) -> float:
     """Score how urgently a chord needs practice (higher = weaker)."""
     rec = stats.get("chords", {}).get(seq)
@@ -187,6 +220,23 @@ def short_cmd(cmd: str) -> str:
     """Shorten home script prefix for display."""
     home_bin = str(Path.home() / ".local" / "bin") + "/"
     return cmd.replace(home_bin, "").replace("/home/yusrTix/.local/bin/", "")
+
+
+def launch_detached(cmd: str) -> None:
+    """Launch a shortcut command detached after 150ms so tui-chord closes cleanly."""
+    if not cmd:
+        return
+    env = os.environ.copy()
+    home_bin = str(Path.home() / ".local" / "bin")
+    env["PATH"] = f"{home_bin}:{env.get('PATH', '')}"
+    subprocess.Popen(
+        ["sh", "-c", 'sleep 0.15; exec sh -c "$1"', "_", cmd],
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=env,
+    )
 
 
 class RawTerminal:
@@ -228,7 +278,7 @@ def read_key(fd: int) -> str:
         return "TAB"
     if ch in (b"\r", b"\n"):
         return "ENTER"
-    return ch.decode("utf-8", errors="ignore").lower()
+    return ch.decode("utf-8", errors="ignore")
 
 
 def clear_screen() -> None:
@@ -248,8 +298,13 @@ def hr() -> str:
     return f" {DIM}{'─' * term_width()}{RESET}"
 
 
-def render_slots(seq: str, pos: int, hint_char: str = "", error_msg: str = "") -> str:
-    """Render live sequential key slots with color feedback."""
+def render_slots(
+    seq: str,
+    pos: int,
+    hint_level: int = 0,
+    error_msg: str = "",
+) -> str:
+    """Render live sequential key slots with 2-level hint feedback."""
     parts = [f"{DIM}Super+Space{RESET}"]
     for i, ch in enumerate(seq):
         if i < pos:
@@ -257,12 +312,15 @@ def render_slots(seq: str, pos: int, hint_char: str = "", error_msg: str = "") -
         elif i == pos:
             if error_msg:
                 parts.append(f"{RED}[ _ ]{RESET}")
-            elif hint_char:
-                parts.append(f"{YELLOW}[ {hint_char} ]{RESET}")
+            elif hint_level >= 1:
+                parts.append(f"{YELLOW}[ {ch} ]{RESET}")
             else:
                 parts.append(f"{CYAN}[ _ ]{RESET}")
         else:
-            parts.append(f"{DIM}[ . ]{RESET}")
+            if hint_level >= 2:
+                parts.append(f"{YELLOW}[ {ch} ]{RESET}")
+            else:
+                parts.append(f"{DIM}[ . ]{RESET}")
     return f" {f' {DIM}>{RESET} '.join(parts)}"
 
 
@@ -273,13 +331,12 @@ def run_drill_session(
     stats: dict[str, Any],
     mode_name: str,
     speedrun: bool = False,
-) -> tuple[str, list[dict[str, Any]]]:
+) -> tuple[str, list[dict[str, str]]]:
     """Run an interactive muscle-memory drill session and return next action."""
     total = len(chords)
     idx = 0
     correct_count = 0
     clean_count = 0
-    wrong_key_presses = 0
     reaction_times: list[int] = []
     streak = 0
     best_session_streak = 0
@@ -291,7 +348,7 @@ def run_drill_session(
         pos = 0
         had_error_on_item = False
         used_hint_on_item = False
-        hint_char = ""
+        hint_level = 0
         error_msg = ""
         started = time.monotonic()
 
@@ -311,13 +368,22 @@ def run_drill_session(
                 f"  {DIM}Kategori :{RESET} {CYAN}{root_cat}{RESET} - {cat_title}",
                 f"  {DIM}Fungsi   :{RESET} {WHITE}{item['label']}{RESET}",
                 "",
-                render_slots(seq, pos, hint_char=hint_char, error_msg=error_msg),
+                render_slots(seq, pos, hint_level=hint_level, error_msg=error_msg),
                 "",
             ]
             if error_msg:
                 lines.append(f"  {RED}{error_msg}{RESET}")
-            elif hint_char:
-                lines.append(f"  {YELLOW}Hint: ketik '{hint_char}'{RESET}")
+            elif hint_level == 1:
+                sub_prefix = seq[: pos + 1]
+                sub_name = groups.get(sub_prefix, "")
+                extra = f" ({sub_name})" if sub_name else ""
+                lines.append(
+                    f"  {YELLOW}Hint 1/2: ketik '{seq[pos]}'{extra} — '?' lagi untuk semua sisa{RESET}"
+                )
+            elif hint_level >= 2:
+                lines.append(
+                    f"  {YELLOW}Hint 2/2: sisa urutan '{format_seq(seq[pos:])}'{RESET}"
+                )
             else:
                 lines.append(f"  {DIM}Ketik urutan tombol langsung (tanpa Enter){RESET}")
 
@@ -325,24 +391,26 @@ def run_drill_session(
                 [
                     "",
                     hr(),
-                    f"  {DIM}?: Hint huruf   |   Tab: Lewati & Lihat Jawaban   |   Backspace: Mundur   |   Esc: Selesai{RESET}",
+                    f"  {DIM}?: Hint (2 level)  |  Tab: Jawab/Jalankan  |  Backspace: Mundur  |  Esc: Selesai{RESET}",
                 ]
             )
             sys.stdout.write("\r\n".join(lines) + "\r\n")
             sys.stdout.flush()
 
-            key = read_key(fd)
+            raw_key = read_key(fd)
+            key = raw_key.lower() if len(raw_key) == 1 else raw_key
+
             if key == "ESC":
                 idx = total
                 break
             if key == "BACKSPACE":
                 if pos > 0:
                     pos -= 1
-                hint_char = ""
+                hint_level = 0
                 error_msg = ""
                 continue
             if key == "?":
-                hint_char = seq[pos]
+                hint_level = min(2, hint_level + 1)
                 used_hint_on_item = True
                 rec = get_chord_stat(stats, seq)
                 rec["hints"] += 1
@@ -357,7 +425,7 @@ def run_drill_session(
                 session_misses.append({"item": item, "reason": "skip"})
                 clear_screen()
                 out = [
-                    f" {BOLD}key-drill{RESET} {DIM}({mode_name}) - Dilewati{RESET}",
+                    f" {BOLD}key-drill{RESET} {DIM}({mode_name}) - Referensi Jawaban{RESET}",
                     hr(),
                     "",
                     f"  {DIM}Fungsi  :{RESET} {WHITE}{item['label']}{RESET}",
@@ -365,11 +433,16 @@ def run_drill_session(
                     f"  {DIM}Perintah:{RESET} {DIM}{short_cmd(item['cmd'])}{RESET}",
                     "",
                     hr(),
-                    f"  {DIM}Tekan tombol apa saja untuk lanjut...{RESET}",
+                    f"  {CYAN}[x]{RESET} Jalankan Shortcut & Keluar   |   {DIM}[Tombol lain] Lanjut soal{RESET}",
                 ]
                 sys.stdout.write("\r\n".join(out) + "\r\n")
                 sys.stdout.flush()
-                read_key(fd)
+                next_k = read_key(fd).lower()
+                if next_k == "x":
+                    stats["sessions"] = stats.get("sessions", 0) + 1
+                    save_stats(stats)
+                    launch_detached(item["cmd"])
+                    return "quit", []
                 if speedrun:
                     idx = total
                 break
@@ -378,7 +451,7 @@ def run_drill_session(
 
             if key == seq[pos]:
                 pos += 1
-                hint_char = ""
+                hint_level = 0
                 error_msg = ""
                 if pos == len(seq):
                     elapsed_ms = int((time.monotonic() - started) * 1000)
@@ -412,9 +485,8 @@ def run_drill_session(
                     ]
                     sys.stdout.write("\r\n".join(ok_lines) + "\r\n")
                     sys.stdout.flush()
-                    time.sleep(0.32)
+                    time.sleep(0.30)
             else:
-                wrong_key_presses += 1
                 rec = get_chord_stat(stats, seq)
                 rec["wrong"] += 1
                 if not had_error_on_item:
@@ -442,7 +514,7 @@ def run_drill_session(
                     read_key(fd)
                     idx = total
                     break
-                error_msg = f"Salah '{key}' — coba lagi (atau '?' untuk hint)"
+                error_msg = f"Salah '{key}' — coba lagi ('?' hint, Tab jawaban)"
 
         idx += 1
         if speedrun and idx == total and pos == len(seq):
@@ -472,7 +544,7 @@ def run_drill_session(
             weak_top.append(m["item"])
             seen_seqs.add(s)
     for c in weak_list:
-        if len(weak_top) >= 5:
+        if len(weak_top) >= 4:
             break
         if c["seq"] not in seen_seqs and stats.get("chords", {}).get(c["seq"], {}).get("wrong", 0) > 0:
             weak_top.append(c)
@@ -483,29 +555,28 @@ def run_drill_session(
         sum_lines = [
             f" {BOLD}Ringkasan Sesi - {mode_name}{RESET}",
             hr(),
-            f"  Benar: {GREEN}{correct_count}{RESET} | Clean (tanpa salah/hint): {CYAN}{clean_count}{RESET} | Akurasi: {WHITE}{acc:.0f}%{RESET}",
-            f"  Rata-rata reaksi: {YELLOW}{avg_ms} ms{RESET} ({avg_ms/1000:.2f}s)  |  Best streak sesi: {GREEN}{best_session_streak}{RESET}",
-            f"  All-time best streak: {CYAN}{stats.get('best_streak', 0)}{RESET}  |  Speedrun record: {CYAN}{stats.get('best_speedrun_streak', 0)}{RESET}",
+            f"  Benar: {GREEN}{correct_count}{RESET} | Clean: {CYAN}{clean_count}{RESET} | Akurasi: {WHITE}{acc:.0f}%{RESET} | Reaksi: {YELLOW}{avg_ms} ms{RESET}",
+            f"  Streak sesi: {GREEN}{best_session_streak}{RESET} | All-time: {CYAN}{stats.get('best_streak', 0)}{RESET} | Speedrun: {CYAN}{stats.get('best_speedrun_streak', 0)}{RESET}",
         ]
         if weak_top:
             sum_lines.append("")
-            sum_lines.append(f"  {BOLD}Shortcut untuk diulang:{RESET}")
-            for w in weak_top[:4]:
+            sum_lines.append(f"  {BOLD}Shortcut untuk diulang (ketuk 1-4 untuk langsung tes jalan):{RESET}")
+            for i, w in enumerate(weak_top[:4], 1):
                 sum_lines.append(
-                    f"   {YELLOW}Super+Space > {format_seq(w['seq']):<10}{RESET} {w['label']}"
+                    f"   {CYAN}[{i}]{RESET} {YELLOW}{format_seq(w['seq']):<10}{RESET} {w['label']}"
                 )
         sum_lines.extend(
             [
                 "",
                 hr(),
-                f"  {CYAN}[a]{RESET} Ulangi   {CYAN}[w]{RESET} Latih yang Lemah   {CYAN}[m]{RESET} Menu   {CYAN}[q]{RESET} Keluar",
+                f"  {CYAN}[a]{RESET} Ulangi   {CYAN}[w]{RESET} Latih Lemah   {CYAN}[m]{RESET} Menu   {CYAN}[q]{RESET} Keluar",
             ]
         )
         sys.stdout.write("\r\n".join(sum_lines) + "\r\n")
         sys.stdout.flush()
 
-        k = read_key(fd)
-        if k in ("q", "ESC"):
+        k = read_key(fd).lower()
+        if k in ("q", "esc"):
             return "quit", weak_top
         if k == "m":
             return "menu", weak_top
@@ -513,12 +584,103 @@ def run_drill_session(
             return "again", weak_top
         if k == "w":
             return "weak", weak_top
+        if k in ("1", "2", "3", "4"):
+            pick_idx = int(k) - 1
+            if pick_idx < len(weak_top):
+                launch_detached(weak_top[pick_idx]["cmd"])
+                return "quit", weak_top
+
+
+def run_rc_flashcards(
+    fd: int, rc_rows: list[tuple[str, str, str]]
+) -> str:
+    """Flashcard drill for primary single-chord labwc rc.xml bindings."""
+    pool = [r for r in rc_rows if not r[0].lower().startswith("super+space")]
+    if not pool:
+        return "menu"
+    random.shuffle(pool)
+    deck = pool[: min(12, len(pool))]
+    missed: list[tuple[str, str, str]] = []
+    known = 0
+    idx = 0
+
+    while idx < len(deck):
+        key_str, desc, exec_cmd = deck[idx]
+        clear_screen()
+        lines = [
+            f" {BOLD}rc.xml Flashcards{RESET} {DIM}({idx + 1}/{len(deck)}){RESET}",
+            hr(),
+            "",
+            f"  {DIM}Aksi / Fungsi:{RESET} {WHITE}{desc}{RESET}",
+            "",
+            f"  {DIM}Shortcut     :{RESET} {CYAN}[ tekan Space untuk intip jawaban ]{RESET}",
+            "",
+            hr(),
+            f"  {DIM}[Space] Buka Jawaban   |   [Esc] Kembali ke Menu{RESET}",
+        ]
+        sys.stdout.write("\r\n".join(lines) + "\r\n")
+        sys.stdout.flush()
+
+        k = read_key(fd).lower()
+        if k in ("esc", "q"):
+            return "menu"
+
+        clear_screen()
+        rev = [
+            f" {BOLD}rc.xml Flashcards{RESET} {DIM}({idx + 1}/{len(deck)}){RESET}",
+            hr(),
+            "",
+            f"  {DIM}Aksi / Fungsi:{RESET} {WHITE}{desc}{RESET}",
+            f"  {DIM}Shortcut     :{RESET} {YELLOW}{key_str}{RESET}",
+            "",
+            hr(),
+            f"  {GREEN}[k]{RESET} Hafal   {RED}[u]{RESET} Ulangi lagi"
+            + (f"   {CYAN}[x]{RESET} Jalankan & Keluar" if exec_cmd else "")
+            + f"   {DIM}[Esc] Menu{RESET}",
+        ]
+        sys.stdout.write("\r\n".join(rev) + "\r\n")
+        sys.stdout.flush()
+
+        ans = read_key(fd).lower()
+        if ans in ("esc", "q"):
+            return "menu"
+        if ans == "x" and exec_cmd:
+            launch_detached(exec_cmd)
+            return "quit"
+        if ans == "u":
+            missed.append((key_str, desc, exec_cmd))
+        else:
+            known += 1
+        idx += 1
+
+        if idx == len(deck) and missed:
+            deck = missed
+            missed = []
+            idx = 0
+
+    clear_screen()
+    done = [
+        f" {BOLD}rc.xml Flashcards Selesai{RESET}",
+        hr(),
+        f"  Shortcut dikuasai: {GREEN}{known}{RESET}",
+        "",
+        hr(),
+        f"  {CYAN}[a]{RESET} Ulangi   {CYAN}[m]{RESET} Menu   {CYAN}[q]{RESET} Keluar",
+    ]
+    sys.stdout.write("\r\n".join(done) + "\r\n")
+    sys.stdout.flush()
+    k = read_key(fd).lower()
+    if k == "a":
+        return run_rc_flashcards(fd, rc_rows)
+    if k == "q":
+        return "quit"
+    return "menu"
 
 
 def show_category_picker(
     fd: int, chords: list[dict[str, str]], groups: dict[str, str], stats: dict[str, Any]
 ) -> str | None:
-    """Pick a top-level category letter with a single keypress."""
+    """Pick a top-level category letter with mastery progress bar."""
     cats = sorted({c["seq"][0] for c in chords})
     while True:
         clear_screen()
@@ -529,98 +691,178 @@ def show_category_picker(
         ]
         for cat in cats:
             sub = [c for c in chords if c["seq"][0] == cat]
-            att = sum(stats.get("chords", {}).get(c["seq"], {}).get("attempts", 0) for c in sub)
-            cor = sum(stats.get("chords", {}).get(c["seq"], {}).get("correct", 0) for c in sub)
-            acc_str = f"{(cor / att * 100):.0f}%" if att > 0 else "baru"
+            mastered_cnt = sum(
+                1 for c in sub if is_mastered(stats.get("chords", {}).get(c["seq"]))
+            )
+            pct = (mastered_cnt / max(1, len(sub))) * 100.0
             gname = groups.get(cat, sub[0]["cat"])
             lines.append(
-                f"   {YELLOW}[{cat}]{RESET} {gname:<26} {DIM}({len(sub):2d} chord, akurasi: {acc_str}){RESET}"
+                f"   {YELLOW}[{cat}]{RESET} {gname:<25} {mastery_bar(pct, 8)} {pct:3.0f}% {DIM}({mastered_cnt}/{len(sub)}){RESET}"
             )
         lines.extend(["", hr(), f"  {DIM}Ketuk huruf cabang  |  Esc: Kembali{RESET}"])
         sys.stdout.write("\r\n".join(lines) + "\r\n")
         sys.stdout.flush()
 
-        k = read_key(fd)
-        if k in ("ESC", "BACKSPACE", "q"):
+        k = read_key(fd).lower()
+        if k in ("esc", "backspace", "q"):
             return None
         if k in cats:
             return k
 
 
 def show_stats_tui(
-    fd: int, chords: list[dict[str, str]], stats: dict[str, Any]
+    fd: int, chords: list[dict[str, str]], groups: dict[str, str], stats: dict[str, Any]
 ) -> None:
-    """Display local learning stats inside TUI."""
-    now_ts = time.time()
-    practiced = sum(
-        1 for c in chords if stats.get("chords", {}).get(c["seq"], {}).get("attempts", 0) > 0
-    )
-    total_att = sum(r.get("attempts", 0) for r in stats.get("chords", {}).values())
-    total_cor = sum(r.get("correct", 0) for r in stats.get("chords", {}).values())
-    total_ms = sum(r.get("total_ms", 0) for r in stats.get("chords", {}).values())
-    overall_acc = (total_cor / total_att * 100.0) if total_att else 0.0
-    avg_ms = int(total_ms / total_cor) if total_cor else 0
+    """Display local learning stats, mastery bars, and optional reset inside TUI."""
+    while True:
+        now_ts = time.time()
+        practiced = sum(
+            1 for c in chords if stats.get("chords", {}).get(c["seq"], {}).get("attempts", 0) > 0
+        )
+        mastered = sum(
+            1 for c in chords if is_mastered(stats.get("chords", {}).get(c["seq"]))
+        )
+        pct_total = (mastered / max(1, len(chords))) * 100.0
+        tier = mastery_level(mastered, len(chords))
+        total_att = sum(r.get("attempts", 0) for r in stats.get("chords", {}).values())
+        total_cor = sum(r.get("correct", 0) for r in stats.get("chords", {}).values())
+        total_ms = sum(r.get("total_ms", 0) for r in stats.get("chords", {}).values())
+        overall_acc = (total_cor / total_att * 100.0) if total_att else 0.0
+        avg_ms = int(total_ms / total_cor) if total_cor else 0
 
-    weakest = sorted(
-        [c for c in chords if stats.get("chords", {}).get(c["seq"], {}).get("attempts", 0) > 0],
-        key=lambda c: weakness_score(c["seq"], stats, now_ts),
-        reverse=True,
-    )[:5]
+        weakest = sorted(
+            [c for c in chords if stats.get("chords", {}).get(c["seq"], {}).get("attempts", 0) > 0],
+            key=lambda c: weakness_score(c["seq"], stats, now_ts),
+            reverse=True,
+        )[:4]
 
-    clear_screen()
-    lines = [
-        f" {BOLD}Statistik Latihan key-drill{RESET}",
-        hr(),
-        f"  Sesi selesai : {WHITE}{stats.get('sessions', 0)}{RESET}   |   Chord terlatih: {CYAN}{practiced}/{len(chords)}{RESET}",
-        f"  Akurasi total: {GREEN}{overall_acc:.0f}%{RESET} ({total_cor}/{total_att})   |   Rata-rata reaksi: {YELLOW}{avg_ms} ms{RESET}",
-        f"  Best streak  : {GREEN}{stats.get('best_streak', 0)}{RESET}   |   Speedrun record: {CYAN}{stats.get('best_speedrun_streak', 0)}{RESET}",
-        "",
-    ]
-    if weakest:
-        lines.append(f"  {BOLD}Top 5 Terlemah:{RESET}")
-        for w in weakest:
-            rec = stats["chords"][w["seq"]]
-            lines.append(
-                f"   {YELLOW}{format_seq(w['seq']):<10}{RESET} {w['label'][:36]:<36} {DIM}(salah:{rec.get('wrong',0)} hint:{rec.get('hints',0)}){RESET}"
-            )
-    else:
-        lines.append(f"  {DIM}Belum ada riwayat latihan. Mulai Quick Drill untuk mencatat progres.{RESET}")
+        clear_screen()
+        lines = [
+            f" {BOLD}Statistik Latihan key-drill{RESET}   Level: {CYAN}{tier}{RESET} {mastery_bar(pct_total, 10)} {pct_total:.0f}%",
+            hr(),
+            f"  Sesi: {WHITE}{stats.get('sessions', 0)}{RESET} | Terlatih: {CYAN}{practiced}/{len(chords)}{RESET} | Dikuasai: {GREEN}{mastered}/{len(chords)}{RESET}",
+            f"  Akurasi: {GREEN}{overall_acc:.0f}%{RESET} ({total_cor}/{total_att}) | Reaksi: {YELLOW}{avg_ms} ms{RESET} | Best: {GREEN}{stats.get('best_streak', 0)}{RESET} | Speedrun: {CYAN}{stats.get('best_speedrun_streak', 0)}{RESET}",
+            "",
+        ]
+        if weakest:
+            lines.append(f"  {BOLD}Top 4 Terlemah:{RESET}")
+            for w in weakest:
+                rec = stats["chords"][w["seq"]]
+                lines.append(
+                    f"   {YELLOW}{format_seq(w['seq']):<10}{RESET} {w['label'][:36]:<36} {DIM}(salah:{rec.get('wrong',0)} hint:{rec.get('hints',0)}){RESET}"
+                )
+        else:
+            cats = sorted({c["seq"][0] for c in chords})
+            lines.append(f"  {DIM}Belum ada riwayat. Mulai latihan untuk membuka statistik.{RESET}")
+            lines.append(f"  {DIM}Kategori tersedia: {' '.join(cats)}{RESET}")
 
-    lines.extend(["", hr(), f"  {DIM}Data: {STATS_PATH}  |  Tekan tombol apa saja...{RESET}"])
-    sys.stdout.write("\r\n".join(lines) + "\r\n")
-    sys.stdout.flush()
-    read_key(fd)
+        lines.extend(
+            [
+                "",
+                hr(),
+                f"  {RED}[X]{RESET} Reset Statistik   |   {DIM}[Tombol lain] Kembali{RESET}",
+            ]
+        )
+        sys.stdout.write("\r\n".join(lines) + "\r\n")
+        sys.stdout.flush()
+
+        raw_k = read_key(fd)
+        if raw_k == "X":
+            clear_screen()
+            conf = [
+                f" {RED}Konfirmasi Reset Statistik{RESET}",
+                hr(),
+                "",
+                f"  Hapus seluruh riwayat di {STATS_PATH}?",
+                "",
+                f"  {RED}[y]{RESET} Ya, reset semua   |   {DIM}[n/Esc] Batal{RESET}",
+            ]
+            sys.stdout.write("\r\n".join(conf) + "\r\n")
+            sys.stdout.flush()
+            if read_key(fd).lower() == "y":
+                stats.clear()
+                stats.update(default_stats())
+                save_stats(stats)
+            continue
+        return
 
 
-def show_rc_tui(fd: int, rc_rows: list[tuple[str, str]]) -> None:
-    """Display main labwc rc.xml bindings inside TUI with simple paging."""
+def show_rc_tui(fd: int, rc_rows: list[tuple[str, str, str]]) -> str:
+    """Display main labwc rc.xml bindings inside TUI with paging and live test."""
     page = 0
-    per_page = 10
+    per_page = 9
     total_pages = max(1, (len(rc_rows) + per_page - 1) // per_page)
     while True:
         clear_screen()
         chunk = rc_rows[page * per_page : (page + 1) * per_page]
         lines = [
-            f" {BOLD}Shortcut Utama labwc (rc.xml){RESET}  {DIM}[Hal {page + 1}/{total_pages}]{RESET}",
+            f" {BOLD}Referensi Shortcut Utama (rc.xml){RESET}  {DIM}[Hal {page + 1}/{total_pages}]{RESET}",
             hr(),
         ]
-        for k, desc in chunk:
-            lines.append(f"  {YELLOW}{k:<20}{RESET} {desc[:48]}")
+        for idx, (k, desc, _) in enumerate(chunk, 1):
+            lines.append(f"  {CYAN}[{idx}]{RESET} {YELLOW}{k:<19}{RESET} {desc[:44]}")
         lines.extend(
             [
                 hr(),
-                f"  {CYAN}[n]{RESET} Berikutnya   {CYAN}[p]{RESET} Sebelumnya   {CYAN}[q/Esc]{RESET} Kembali",
+                f"  {CYAN}[1-9]{RESET} Tes Jalankan   {CYAN}[n/p]{RESET} Halaman   {CYAN}[q/Esc]{RESET} Kembali",
             ]
         )
         sys.stdout.write("\r\n".join(lines) + "\r\n")
         sys.stdout.flush()
-        k = read_key(fd)
-        if k in ("q", "ESC", "BACKSPACE"):
-            return
+        k = read_key(fd).lower()
+        if k in ("q", "esc", "backspace"):
+            return "menu"
         if k in ("n", " ") and page + 1 < total_pages:
             page += 1
         elif k == "p" and page > 0:
             page -= 1
+        elif k.isdigit() and 1 <= int(k) <= len(chunk):
+            exec_cmd = chunk[int(k) - 1][2]
+            if exec_cmd:
+                launch_detached(exec_cmd)
+                return "quit"
+
+
+def show_chord_browser(
+    fd: int, chords: list[dict[str, str]], groups: dict[str, str]
+) -> str:
+    """Interactive chord browser where pressing 1-9 immediately runs that chord."""
+    cat = show_category_picker(fd, chords, groups, load_stats())
+    if not cat:
+        return "menu"
+    sub = [c for c in chords if c["seq"].startswith(cat)]
+    page = 0
+    per_page = 9
+    total_pages = max(1, (len(sub) + per_page - 1) // per_page)
+    while True:
+        clear_screen()
+        chunk = sub[page * per_page : (page + 1) * per_page]
+        lines = [
+            f" {BOLD}Tes Shortcut Langsung - [{cat}] {groups.get(cat, '')}{RESET} {DIM}[Hal {page + 1}/{total_pages}]{RESET}",
+            hr(),
+        ]
+        for idx, item in enumerate(chunk, 1):
+            lines.append(
+                f"  {CYAN}[{idx}]{RESET} {YELLOW}{format_seq(item['seq']):<10}{RESET} {item['label'][:52]}"
+            )
+        lines.extend(
+            [
+                hr(),
+                f"  {CYAN}[1-9]{RESET} Jalankan & Keluar   {CYAN}[n/p]{RESET} Halaman   {CYAN}[q/Esc]{RESET} Kembali",
+            ]
+        )
+        sys.stdout.write("\r\n".join(lines) + "\r\n")
+        sys.stdout.flush()
+        k = read_key(fd).lower()
+        if k in ("q", "esc", "backspace"):
+            return "menu"
+        if k in ("n", " ") and page + 1 < total_pages:
+            page += 1
+        elif k == "p" and page > 0:
+            page -= 1
+        elif k.isdigit() and 1 <= int(k) <= len(chunk):
+            launch_detached(chunk[int(k) - 1]["cmd"])
+            return "quit"
 
 
 def build_deck(
@@ -723,28 +965,35 @@ def run_tui(args: argparse.Namespace) -> int:
         if args.speedrun:
             launch_mode(fd, "speedrun", chords, groups, stats, args.count)
             return 0
+        if args.rc_drill:
+            run_rc_flashcards(fd, rc_rows)
+            return 0
 
         while True:
+            mastered = sum(
+                1 for c in chords if is_mastered(stats.get("chords", {}).get(c["seq"]))
+            )
+            pct = (mastered / max(1, len(chords))) * 100.0
+            tier = mastery_level(mastered, len(chords))
             clear_screen()
             lines = [
-                f" {BOLD}key-drill{RESET} {DIM}- Labwc Keychord Muscle-Memory Trainer ({len(chords)} chords){RESET}",
+                f" {BOLD}key-drill{RESET} {DIM}({len(chords)} chords){RESET}   {CYAN}{tier}{RESET} {mastery_bar(pct, 8)} {pct:.0f}%",
                 hr(),
-                "",
                 f"   {CYAN}[1]{RESET} Quick Drill          {DIM}10 soal acak dari semua kategori{RESET}",
                 f"   {CYAN}[2]{RESET} Category Focus       {DIM}Fokus 1 cabang (s / c / n / a / w / h){RESET}",
-                f"   {CYAN}[3]{RESET} Weakest First        {DIM}Prioritaskan shortcut tersulit/belum hafal{RESET}",
+                f"   {CYAN}[3]{RESET} Weakest First        {DIM}Spaced repetition soal tersulit{RESET}",
                 f"   {CYAN}[4]{RESET} Speedrun / Streak    {DIM}Beruntun tanpa salah (Best: {stats.get('best_speedrun_streak', 0)}){RESET}",
+                f"   {CYAN}[5]{RESET} rc.xml Flashcards    {DIM}Latih shortcut 1-tombol utama ({len(rc_rows)} bind){RESET}",
                 "",
-                f"   {YELLOW}[s]{RESET} Statistik            {YELLOW}[r]{RESET} Referensi rc.xml ({len(rc_rows)} bind)            {RED}[q]{RESET} Keluar",
-                "",
+                f"   {YELLOW}[b]{RESET} Tes & Jalankan Chord   {YELLOW}[s]{RESET} Statistik   {YELLOW}[r]{RESET} Ref rc.xml   {RED}[q]{RESET} Keluar",
                 hr(),
                 f"  {DIM}Ketuk angka/huruf untuk langsung mulai (tanpa Enter){RESET}",
             ]
             sys.stdout.write("\r\n".join(lines) + "\r\n")
             sys.stdout.flush()
 
-            k = read_key(fd)
-            if k in ("q", "ESC"):
+            k = read_key(fd).lower()
+            if k in ("q", "esc"):
                 return 0
             if k == "1":
                 if launch_mode(fd, "quick", chords, groups, stats, args.count) == "quit":
@@ -758,10 +1007,17 @@ def run_tui(args: argparse.Namespace) -> int:
             elif k == "4":
                 if launch_mode(fd, "speedrun", chords, groups, stats, args.count) == "quit":
                     return 0
+            elif k == "5":
+                if run_rc_flashcards(fd, rc_rows) == "quit":
+                    return 0
+            elif k == "b":
+                if show_chord_browser(fd, chords, groups) == "quit":
+                    return 0
             elif k == "s":
-                show_stats_tui(fd, chords, stats)
+                show_stats_tui(fd, chords, groups, stats)
             elif k == "r":
-                show_rc_tui(fd, rc_rows)
+                if show_rc_tui(fd, rc_rows) == "quit":
+                    return 0
 
 
 def print_cli_stats() -> int:
@@ -771,8 +1027,12 @@ def print_cli_stats() -> int:
     practiced = sum(
         1 for c in chords if stats.get("chords", {}).get(c["seq"], {}).get("attempts", 0) > 0
     )
+    mastered = sum(
+        1 for c in chords if is_mastered(stats.get("chords", {}).get(c["seq"]))
+    )
     print(f"Total keychords : {len(chords)}")
     print(f"Practiced       : {practiced}/{len(chords)}")
+    print(f"Mastered        : {mastered}/{len(chords)} ({mastery_level(mastered, len(chords))})")
     print(f"Sessions        : {stats.get('sessions', 0)}")
     print(f"Best streak     : {stats.get('best_streak', 0)}")
     print(f"Speedrun record : {stats.get('best_speedrun_streak', 0)}")
@@ -783,7 +1043,7 @@ def print_cli_stats() -> int:
 def print_cli_rc() -> int:
     """Print rc.xml main keybinds non-interactively."""
     rows = load_rc_summary(RC_PATH)
-    for k, desc in rows:
+    for k, desc, _ in rows:
         print(f"{k:<22} | {desc}")
     return 0
 
@@ -798,6 +1058,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--cat", metavar="KEY", help="Fokus kategori (s, c, n, a, w, h)")
     p.add_argument("--weak", action="store_true", help="Latih shortcut terlemah lebih dulu")
     p.add_argument("--speedrun", action="store_true", help="Mulai Speedrun / Streak Mode")
+    p.add_argument("--rc-drill", action="store_true", help="Latih flashcard shortcut rc.xml")
     p.add_argument("-n", "--count", type=int, default=10, help="Jumlah soal (default: 10)")
     p.add_argument("--stats", action="store_true", help="Tampilkan ringkasan statistik lalu keluar")
     p.add_argument("--rc", action="store_true", help="Tampilkan ringkasan keybind rc.xml lalu keluar")

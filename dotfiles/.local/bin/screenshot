@@ -1,2 +1,8 @@
-#!/bin/sh
-exec /home/yusrTix/.local/bin/snap-shot "$@"
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use autodie;
+
+my $home = $ENV{HOME} // '/home/yusrTix';
+my $bin  = "$home/.local/bin/snap-shot";
+CORE::exec { $bin } $bin, @ARGV;

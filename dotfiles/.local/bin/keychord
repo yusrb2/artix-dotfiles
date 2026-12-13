@@ -1,178 +1,292 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use autodie;
+use POSIX qw(:termios_h setsid);
+use IO::Select;
+use Time::HiRes qw(usleep);
 
-CHORD_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/labwc/keychords.tsv"
-if [[ ! -r "${CHORD_FILE}" ]]; then
-  notify-send -u critical -t 4000 "Keychord" "File ${CHORD_FILE} tidak ditemukan."
-  exit 1
-fi
+my $xdg_cfg    = $ENV{XDG_CONFIG_HOME} // (($ENV{HOME} // '/home/yusrTix') . '/.config');
+my $chord_file = "$xdg_cfg/labwc/keychords.tsv";
+my $last_file  = '/tmp/keychord.last';
+my $home       = $ENV{HOME} // '/home/yusrTix';
 
-declare -A CHORD_GROUPS=()
-declare -A LABELS=()
-declare -A CMDS=()
-declare -a SEQS=()
-
-while IFS=$'\t' read -r col1 col2 col3 col4; do
-  [[ -z "${col1}" ]] && continue
-  if [[ "${col1}" == "#group" ]]; then
-    CHORD_GROUPS["${col2}"]="${col3}"
-    continue
-  fi
-  [[ "${col1}" == \#* ]] && continue
-  SEQS+=("${col1}")
-  LABELS["${col1}"]="${col3}"
-  CMDS["${col1}"]="${col4}"
-done < "${CHORD_FILE}"
-
-C_RESET=$'\033[0m'
-C_BOLD=$'\033[1m'
-C_DIM=$'\033[2m'
-C_ACCENT=$'\033[36m'
-C_KEY=$'\033[1;33m'
-C_BRANCH=$'\033[1;34m'
-C_WARN=$'\033[1;31m'
-
-cleanup() {
-  printf '\033[?25h'
-}
-trap cleanup EXIT
-printf '\033[?25l'
-
-prefix=""
-notice=""
-
-format_breadcrumb() {
-  local p="$1"
-  local out="Super+Space"
-  local cur=""
-  local i ch gname
-  for ((i = 0; i < ${#p}; i++)); do
-    ch="${p:i:1}"
-    cur+="${ch}"
-    gname="${CHORD_GROUPS[${cur}]:-}"
-    if [[ -n "${gname}" ]]; then
-      out+=" ${C_DIM}❯${C_RESET} ${C_ACCENT}${ch}${C_RESET} ${C_DIM}(${gname})${C_RESET}"
-    else
-      out+=" ${C_DIM}❯${C_RESET} ${C_ACCENT}${ch}${C_RESET}"
-    fi
-  done
-  printf '%s' "${out}"
+if (!-r $chord_file) {
+    system('notify-send', '-u', 'critical', '-t', '4000', 'Keychord', "File $chord_file tidak ditemukan.");
+    exit 1;
 }
 
-render_menu() {
-  local p="$1"
-  local plen=${#p}
-  local -A next_branches=()
-  local -A next_leaves=()
-  local seq ch rest
+my (%chord_groups, %labels, %cmds, @seqs);
+open my $cfh, '<', $chord_file;
+while (<$cfh>) {
+    chomp;
+    next if $_ eq '';
+    my @cols = split /\t/, $_, 4;
+    next unless @cols;
+    if ($cols[0] eq '#group' && @cols >= 3) {
+        $chord_groups{$cols[1]} = $cols[2];
+        next;
+    }
+    next if $cols[0] =~ /^#/;
+    next unless @cols == 4;
+    push @seqs, $cols[0];
+    $labels{$cols[0]} = $cols[2];
+    $cmds{$cols[0]}   = $cols[3];
+}
+close $cfh;
 
-  for seq in "${SEQS[@]}"; do
-    [[ "${seq}" == "${p}"* ]] || continue
-    rest="${seq:${plen}}"
-    [[ -z "${rest}" ]] && continue
-    ch="${rest:0:1}"
-    if [[ ${#rest} -eq 1 ]]; then
-      next_leaves["${ch}"]="${LABELS[${seq}]}"
-    else
-      if [[ -n "${CHORD_GROUPS[${p}${ch}]:-}" ]]; then
-        next_branches["${ch}"]="+${CHORD_GROUPS[${p}${ch}]}"
-      else
-        next_branches["${ch}"]="+Submenu"
-      fi
-    fi
-  done
+my $C_RESET  = "\033[0m";
+my $C_BOLD   = "\033[1m";
+my $C_DIM    = "\033[2m";
+my $C_ACCENT = "\033[36m";
+my $C_KEY    = "\033[1;33m";
+my $C_BRANCH = "\033[1;34m";
+my $C_WARN   = "\033[1;31m";
+my $C_OK     = "\033[1;32m";
 
-  local -a keys=()
-  local k
-  for k in "${!next_branches[@]}" "${!next_leaves[@]}"; do
-    keys+=("${k}")
-  done
-  mapfile -t keys < <(printf '%s\n' "${keys[@]}" | sort -u)
+my $stdin_fd = fileno(STDIN);
+my $orig_termios = POSIX::Termios->new();
+my $raw_enabled  = 0;
 
-  printf '\033[H\033[2J'
-  printf ' %s%s%s\n' "${C_BOLD}" "$(format_breadcrumb "${p}")" "${C_RESET}"
-  printf ' %s────────────────────────────────────────────────────────────────────────%s\n' "${C_DIM}" "${C_RESET}"
-
-  local i=0
-  local total=${#keys[@]}
-  local col_txt
-  for k in "${keys[@]}"; do
-    if [[ -n "${next_branches[${k}]:-}" ]]; then
-      col_txt=$(printf ' %s[%s]%s %s%-31s%s' "${C_KEY}" "${k}" "${C_RESET}" "${C_BRANCH}" "${next_branches[${k}]:0:31}" "${C_RESET}")
-    else
-      col_txt=$(printf ' %s[%s]%s %-31s' "${C_KEY}" "${k}" "${C_RESET}" "${next_leaves[${k}]:0:31}")
-    fi
-    printf '%s' "${col_txt}"
-    i=$((i + 1))
-    if (( i % 2 == 0 )) || (( i == total )); then
-      printf '\n'
-    else
-      printf ' '
-    fi
-  done
-
-  printf ' %s────────────────────────────────────────────────────────────────────────%s\n' "${C_DIM}" "${C_RESET}"
-  if [[ -n "${notice}" ]]; then
-    printf ' %s%s%s\n' "${C_WARN}" "${notice}" "${C_RESET}"
-  fi
-  printf ' %sKetuk tombol langsung (tanpa Enter)  |  Backspace: Kembali  |  Esc: Batal  |  ?: Bantuan%s\n' "${C_DIM}" "${C_RESET}"
+if (-t STDIN) {
+    $orig_termios->getattr($stdin_fd);
+    my $raw = POSIX::Termios->new();
+    $raw->getattr($stdin_fd);
+    $raw->setlflag($raw->getlflag & ~(ECHO | ICANON | IEXTEN));
+    $raw->setiflag($raw->getiflag & ~(IXON | ICRNL));
+    $raw->setcc(VMIN, 1);
+    $raw->setcc(VTIME, 0);
+    $raw->setattr($stdin_fd, TCSANOW);
+    $raw_enabled = 1;
+    local $| = 1;
+    print "\033[?25l";
 }
 
-has_children() {
-  local p="$1"
-  local seq
-  for seq in "${SEQS[@]}"; do
-    if [[ "${seq}" == "${p}"* && "${seq}" != "${p}" ]]; then
-      return 0
-    fi
-  done
-  return 1
+END {
+    local $?;
+    if ($raw_enabled && defined $orig_termios) {
+        $orig_termios->setattr($stdin_fd, TCSANOW);
+    }
+    print "\033[?25h\033[0m";
 }
 
-while true; do
-  render_menu "${prefix}"
-  notice=""
+$SIG{INT}  = sub { exit 0 };
+$SIG{TERM} = sub { exit 0 };
 
-  IFS= read -rsn1 key || exit 0
+sub read_line_quiet {
+    my ($p) = @_;
+    return '' unless -r $p;
+    CORE::open my $fh, '<', $p or return '';
+    my $v = <$fh>;
+    CORE::close $fh;
+    return '' unless defined $v;
+    chomp $v;
+    return $v;
+}
 
-  # Tangani Esc atau escape sequence (panah, F-key, dll.) -> batal
-  if [[ "${key}" == $'\x1b' ]]; then
-    read -rsn2 -t 0.02 _ || true
-    exit 0
-  fi
+sub mini_status {
+    my $temp = '';
+    for my $z (glob '/sys/class/thermal/thermal_zone*') {
+        my $zt = read_line_quiet("$z/type");
+        if ($zt eq 'x86_pkg_temp' || $zt eq 'TCPU') {
+            my $zv = read_line_quiet("$z/temp");
+            $temp = int($zv / 1000) . '°C' if $zv =~ /^-?\d+$/;
+            last;
+        }
+    }
+    my $bat = read_line_quiet('/sys/class/power_supply/BAT0/capacity');
+    $bat = $bat ne '' ? "BAT ${bat}%" : '';
 
-  # Backspace -> kembali 1 tingkat (atau keluar jika di root)
-  if [[ "${key}" == $'\x7f' || "${key}" == $'\x08' ]]; then
-    if [[ -n "${prefix}" ]]; then
-      prefix="${prefix:0:${#prefix}-1}"
-      continue
-    else
-      exit 0
-    fi
-  fi
+    my $flags = '';
+    $flags .= ' [CAF]' if -f '/tmp/caffeine.active';
+    $flags .= ' [DND]' if -f '/tmp/focus-mode.active';
 
-  # ? -> buka cheat-sheet keychord di fuzzel
-  if [[ "${key}" == "?" ]]; then
-    PATH="$HOME/.local/bin:$PATH" setsid -f /home/yusrTix/.local/bin/show-keys --chords </dev/null >/dev/null 2>&1
-    exit 0
-  fi
+    my $out = '';
+    $out .= "CPU $temp" if $temp ne '';
+    $out .= ($out ne '' && $bat ne '' ? ' | ' : '') . $bat if $bat ne '';
+    $out .= $flags;
+    return $out;
+}
 
-  # Normalisasi huruf besar ke kecil
-  key="${key,,}"
-  [[ "${key}" =~ ^[a-z0-9]$ ]] || {
-    notice="Tombol tidak valid. Gunakan huruf/angka sesuai daftar."
-    continue
-  }
+sub format_breadcrumb {
+    my ($p) = @_;
+    my $out = 'Super+Space';
+    my $cur = '';
+    for my $ch (split //, $p) {
+        $cur .= $ch;
+        my $gname = $chord_groups{$cur} // '';
+        if ($gname ne '') {
+            $out .= " ${C_DIM}❯${C_RESET} ${C_ACCENT}${ch}${C_RESET} ${C_DIM}(${gname})${C_RESET}";
+        } else {
+            $out .= " ${C_DIM}❯${C_RESET} ${C_ACCENT}${ch}${C_RESET}";
+        }
+    }
+    return $out;
+}
 
-  candidate="${prefix}${key}"
-  if [[ -n "${CMDS[${candidate}]:-}" ]]; then
-    cmd="${CMDS[${candidate}]}"
-    # Jeda singkat 0.15s agar jendela tui-chord menutup sebelum grim/slurp/fuzzel berjalan
-    PATH="$HOME/.local/bin:$PATH" setsid -f sh -c 'sleep 0.15; exec sh -c "$1"' _ "${cmd}" </dev/null >/dev/null 2>&1
-    exit 0
-  elif has_children "${candidate}"; then
-    prefix="${candidate}"
-  else
-    notice="Tidak ada aksi untuk [${key}] pada cabang ini."
-  fi
-done
+sub render_menu {
+    my ($p, $notice) = @_;
+    my $plen = length($p);
+    my (%next_branches, %next_leaves);
+
+    for my $seq (@seqs) {
+        next unless index($seq, $p) == 0;
+        my $rest = substr($seq, $plen);
+        next if $rest eq '';
+        my $ch = substr($rest, 0, 1);
+        if (length($rest) == 1) {
+            $next_leaves{$ch} = $labels{$seq};
+        } else {
+            my $g = $chord_groups{"${p}${ch}"} // '';
+            $next_branches{$ch} = $g ne '' ? "+$g" : '+Submenu';
+        }
+    }
+
+    my %seen = map { $_ => 1 } (keys %next_branches, keys %next_leaves);
+    my @keys = sort keys %seen;
+    my $status_str = mini_status();
+
+    local $| = 1;
+    print "\033[H\033[2J";
+    printf " %s%s%s   %s%s%s\n", $C_BOLD, format_breadcrumb($p), $C_RESET, $C_DIM, $status_str, $C_RESET;
+    printf " %s────────────────────────────────────────────────────────────────────────%s\n", $C_DIM, $C_RESET;
+
+    my $i     = 0;
+    my $total = scalar(@keys);
+    for my $k (@keys) {
+        my $col;
+        if (exists $next_branches{$k}) {
+            my $txt = substr($next_branches{$k}, 0, 31);
+            $col = sprintf(' %s[%s]%s %s%-31s%s', $C_KEY, $k, $C_RESET, $C_BRANCH, $txt, $C_RESET);
+        } else {
+            my $txt = substr($next_leaves{$k}, 0, 31);
+            $col = sprintf(' %s[%s]%s %-31s', $C_KEY, $k, $C_RESET, $txt);
+        }
+        print $col;
+        $i++;
+        print(($i % 2 == 0 || $i == $total) ? "\n" : ' ');
+    }
+
+    printf " %s────────────────────────────────────────────────────────────────────────%s\n", $C_DIM, $C_RESET;
+    if ($notice ne '') {
+        printf " %s%s%s\n", $C_WARN, $notice, $C_RESET;
+    } elsif ($p eq '' && -r $last_file) {
+        my $last_seq = read_line_quiet($last_file);
+        my $last_lbl = $labels{$last_seq} // '';
+        if ($last_lbl ne '') {
+            printf " %s[.]%s Ulangi terakhir: %s%s%s %s(%s)%s\n",
+                $C_OK, $C_RESET, $C_ACCENT, $last_seq, $C_RESET, $C_DIM, $last_lbl, $C_RESET;
+        }
+    }
+    printf " %sKetuk tombol langsung  |  Backspace: Kembali  |  /: Cari  |  ?: Bantuan  |  Esc: Batal%s\n", $C_DIM, $C_RESET;
+}
+
+sub has_children {
+    my ($p) = @_;
+    for my $seq (@seqs) {
+        return 1 if index($seq, $p) == 0 && $seq ne $p;
+    }
+    return 0;
+}
+
+sub spawn_detached_shell {
+    my ($cmd_str, $with_error_toast) = @_;
+    my $pid = CORE::fork();
+    return unless defined $pid;
+    if ($pid == 0) {
+        setsid();
+        $ENV{PATH} = "$home/.local/bin:" . ($ENV{PATH} // '');
+        CORE::open STDIN, '<', '/dev/null';
+        CORE::open STDOUT, '>', '/dev/null';
+        CORE::open STDERR, '>', '/dev/null';
+        if ($with_error_toast) {
+            usleep(150_000);
+            my $rc = CORE::system('sh', '-c', $cmd_str);
+            my $code = $rc >> 8;
+            if ($code == 126 || $code == 127) {
+                CORE::system('notify-send', '-u', 'critical', '-t', '4000', "Keychord Error ($code)", "Gagal menjalankan: $cmd_str");
+            }
+            POSIX::_exit($code);
+        } else {
+            { exec 'sh', '-c', $cmd_str; }
+            POSIX::_exit(1);
+        }
+    }
+}
+
+sub run_chord_cmd {
+    my ($seq) = @_;
+    my $cmd = $cmds{$seq};
+    {
+        if (CORE::open my $lfh, '>', $last_file) {
+            print {$lfh} "$seq\n";
+            CORE::close $lfh;
+        }
+    }
+    spawn_detached_shell($cmd, 1);
+}
+
+sub read_key {
+    my $buf = '';
+    my $n = sysread(STDIN, $buf, 1);
+    return undef unless defined $n && $n > 0;
+    if ($buf eq "\x1b") {
+        my $sel = IO::Select->new(\*STDIN);
+        if ($sel->can_read(0.02)) {
+            my $junk = '';
+            sysread(STDIN, $junk, 16);
+        }
+        return 'ESC';
+    }
+    return 'BS' if $buf eq "\x7f" || $buf eq "\x08";
+    return $buf;
+}
+
+my $prefix = '';
+my $notice = '';
+
+while (1) {
+    render_menu($prefix, $notice);
+    $notice = '';
+
+    my $key = read_key();
+    exit 0 unless defined $key;
+    exit 0 if $key eq 'ESC';
+
+    if ($key eq 'BS') {
+        if ($prefix ne '') {
+            chop $prefix;
+            next;
+        }
+        exit 0;
+    }
+
+    if ($key eq '?' || $key eq '/') {
+        spawn_detached_shell("$home/.local/bin/show-keys --chords", 0);
+        exit 0;
+    }
+
+    if ($key eq '.' && $prefix eq '' && -r $last_file) {
+        my $last_seq = read_line_quiet($last_file);
+        if ($last_seq ne '' && exists $cmds{$last_seq}) {
+            run_chord_cmd($last_seq);
+            exit 0;
+        }
+    }
+
+    $key = lc($key);
+    if ($key !~ /^[a-z0-9]$/) {
+        $notice = 'Tombol tidak valid. Gunakan huruf/angka sesuai daftar.';
+        next;
+    }
+
+    my $candidate = $prefix . $key;
+    if (exists $cmds{$candidate}) {
+        run_chord_cmd($candidate);
+        exit 0;
+    } elsif (has_children($candidate)) {
+        $prefix = $candidate;
+    } else {
+        $notice = "Tidak ada aksi untuk [$key] pada cabang ini.";
+    }
+}

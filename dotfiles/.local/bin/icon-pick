@@ -1,33 +1,61 @@
-#!/bin/sh
-items="✓  Check / Selesai
-✗  Cross / Gagal
-⚠  Warning / Peringatan
-⚡ Flash / Cepat
-🔒 Lock / Terkunci
-🔑 Key / Kredensial
-🖥  Server / Desktop
-🌐 Network / Web
-📡 Ping / Signal
-🔌 Plug / Port
-📁 Folder / Direktori
-📄 File / Dokumen
-📝 Catatan / Edit
-🔍 Search / Cari
-⚙  Config / Settings
-🚀 Deploy / Launch
-🐛 Bug / Debug
-🔥 Hot / Critical
-📌 Pin / Penting
-⏱  Timer / Durasi
-🎧 Audio / Musik
-📋 Clipboard
-→  Panah Kanan
-←  Panah Kiri
-❯  Prompt Chevron
-•  Bullet"
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use autodie;
+use IPC::Open2;
 
-sel=$(printf '%s\n' "$items" | fuzzel --dmenu --prompt="Icon & Emoji ❯ " --width=40 --lines=12)
-[ -z "$sel" ] && exit 0
-glyph=${sel%% *}
-printf '%s' "$glyph" | wl-copy
-wtype "$glyph" 2>/dev/null || true
+my $items = join("\n",
+    '✓  Check / Selesai',
+    '✗  Cross / Gagal',
+    '⚠  Warning / Peringatan',
+    '⚡ Flash / Cepat',
+    '🔒 Lock / Terkunci',
+    '🔑 Key / Kredensial',
+    '🖥  Server / Desktop',
+    '🌐 Network / Web',
+    '📡 Ping / Signal',
+    '🔌 Plug / Port',
+    '📁 Folder / Direktori',
+    '📄 File / Dokumen',
+    '📝 Catatan / Edit',
+    '🔍 Search / Cari',
+    '⚙  Config / Settings',
+    '🚀 Deploy / Launch',
+    '🐛 Bug / Debug',
+    '🔥 Hot / Critical',
+    '📌 Pin / Penting',
+    '⏱  Timer / Durasi',
+    '🎧 Audio / Musik',
+    '📋 Clipboard',
+    '→  Panah Kanan',
+    '←  Panah Kiri',
+    '❯  Prompt Chevron',
+    '•  Bullet',
+) . "\n";
+
+my $sel = '';
+{
+    my ($out_fh, $in_fh);
+    my $pid = eval { open2($out_fh, $in_fh, 'fuzzel', '--dmenu', '--prompt=Icon & Emoji ❯ ', '--width=40', '--lines=12') };
+    if ($pid) {
+        print {$in_fh} $items;
+        CORE::close $in_fh;
+        local $/;
+        $sel = <$out_fh> // '';
+        CORE::close $out_fh;
+        waitpid($pid, 0);
+    }
+}
+chomp $sel;
+exit 0 if $sel eq '';
+
+my ($glyph) = split / /, $sel, 2;
+exit 0 unless defined $glyph && $glyph ne '';
+
+{
+    if (CORE::open my $wfh, '|-', 'wl-copy') {
+        print {$wfh} $glyph;
+        CORE::close $wfh;
+    }
+    CORE::system('wtype', $glyph);
+}

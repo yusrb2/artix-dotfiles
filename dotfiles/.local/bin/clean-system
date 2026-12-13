@@ -1,57 +1,85 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use autodie;
 
-CANDIDATES=(
+my @candidates = qw(
     waybar swaync wlogout nwg-drawer xsettingsd
     easyeffects xdotool nano numbat impala blueman
-)
+);
 
-INSTALLED=()
-for pkg in "${CANDIDATES[@]}"; do
-    if pacman -Qq "$pkg" >/dev/null 2>&1; then
-        INSTALLED+=("$pkg")
-    fi
-done
+sub has_bin {
+    my ($name) = @_;
+    for my $d (split /:/, ($ENV{PATH} // '')) {
+        return 1 if -x "$d/$name";
+    }
+    return 0;
+}
 
-ORPHANS=()
-while IFS= read -r opkg; do
-    [ -n "$opkg" ] && ORPHANS+=("$opkg")
-done < <(pacman -Qtdq 2>/dev/null || true)
+sub pacman_qq {
+    my (@args) = @_;
+    my $pid = CORE::fork();
+    return 0 unless defined $pid;
+    if ($pid == 0) {
+        CORE::open STDIN, '<', '/dev/null';
+        CORE::open STDOUT, '>', '/dev/null';
+        CORE::open STDERR, '>', '/dev/null';
+        { CORE::exec 'pacman', @args; }
+        exit 1;
+    }
+    waitpid($pid, 0);
+    return ($? >> 8) == 0;
+}
 
-echo "=== AUDIT PEMBERSIHAN SISTEM ARTIX ==="
-if [ "${#INSTALLED[@]}" -gt 0 ]; then
-    echo "Paket mubazir terpasang (${#INSTALLED[@]}): ${INSTALLED[*]}"
-else
-    echo "Tidak ada paket mubazir dari daftar audit."
-fi
+sub get_orphans {
+    my @orph;
+    if (CORE::open my $fh, '-|', 'pacman', '-Qtdq') {
+        while (<$fh>) {
+            chomp;
+            push @orph, $_ if $_ ne '';
+        }
+        CORE::close $fh;
+    }
+    return @orph;
+}
 
-if [ "${#ORPHANS[@]}" -gt 0 ]; then
-    echo "Paket orphan terdeteksi (${#ORPHANS[@]}): ${ORPHANS[*]}"
-else
-    echo "Tidak ada paket orphan."
-fi
+my @installed = grep { pacman_qq('-Qq', $_) } @candidates;
+my @orphans   = get_orphans();
 
-if [ "${#INSTALLED[@]}" -eq 0 ] && [ "${#ORPHANS[@]}" -eq 0 ] && ! command -v paccache >/dev/null 2>&1; then
-    echo "Sistem sudah bersih."
-    exit 0
-fi
+print "=== AUDIT PEMBERSIHAN SISTEM ARTIX ===\n";
+if (@installed) {
+    printf "Paket mubazir terpasang (%d): %s\n", scalar(@installed), join(' ', @installed);
+} else {
+    print "Tidak ada paket mubazir dari daftar audit.\n";
+}
 
-read -rp "Lanjutkan penghapusan & bersihkan cache (paccache -rk2)? [y/N]: " ans
-case "${ans:-n}" in
-    y|Y)
-        if [ "${#INSTALLED[@]}" -gt 0 ]; then
-            sudo pacman -Rns "${INSTALLED[@]}"
-        fi
-        ORPHANS_NOW=$(pacman -Qtdq 2>/dev/null || true)
-        if [ -n "$ORPHANS_NOW" ]; then
-            sudo pacman -Rns $ORPHANS_NOW
-        fi
-        if command -v paccache >/dev/null 2>&1; then
-            sudo paccache -rk2
-        fi
-        echo "Pembersihan selesai."
-        ;;
-    *)
-        echo "Dibatalkan."
-        ;;
-esac
+if (@orphans) {
+    printf "Paket orphan terdeteksi (%d): %s\n", scalar(@orphans), join(' ', @orphans);
+} else {
+    print "Tidak ada paket orphan.\n";
+}
+
+if (!@installed && !@orphans && !has_bin('paccache')) {
+    print "Sistem sudah bersih.\n";
+    exit 0;
+}
+
+print 'Lanjutkan penghapusan & bersihkan cache (paccache -rk2)? [y/N]: ' if -t STDIN;
+my $ans = <STDIN> // '';
+chomp $ans;
+
+if ($ans =~ /^[yY]$/) {
+    if (@installed) {
+        CORE::system('sudo', 'pacman', '-Rns', @installed);
+    }
+    my @orphans_now = get_orphans();
+    if (@orphans_now) {
+        CORE::system('sudo', 'pacman', '-Rns', @orphans_now);
+    }
+    if (has_bin('paccache')) {
+        CORE::system('sudo', 'paccache', '-rk2');
+    }
+    print "Pembersihan selesai.\n";
+} else {
+    print "Dibatalkan.\n";
+}

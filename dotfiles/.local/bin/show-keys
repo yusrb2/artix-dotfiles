@@ -1,117 +1,167 @@
-#!/bin/sh
-RC="$HOME/.config/labwc/rc.xml"
-GEST="$HOME/.config/libinput-gestures.conf"
-CHORDS="$HOME/.config/labwc/keychords.tsv"
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use autodie;
+use POSIX qw(setsid);
 
-CHORD_LIST=""
-if [ -r "$CHORDS" ]; then
-    CHORD_LIST=$(awk -F'\t' '
-    !/^#/ && NF >= 4 {
-        seq = $1
-        cat = $2
-        lbl = $3
-        cmd = $4
-        pretty = "Super+Space"
-        n = length(seq)
-        for (i = 1; i <= n; i++) {
-            pretty = pretty " -> " substr(seq, i, 1)
-        }
-        printf "[chord]   %-24s | [%s] %s ::EXEC:: %s\n", pretty, cat, lbl, cmd
-    }' "$CHORDS")
-fi
+my $home   = $ENV{HOME} // '/home/yusrTix';
+my $rc     = "$home/.config/labwc/rc.xml";
+my $gest   = "$home/.config/libinput-gestures.conf";
+my $chords = "$home/.config/labwc/keychords.tsv";
 
-if [ "${1:-}" = "--chords" ]; then
-    DISPLAY_LIST=$(printf '%s\n' "$CHORD_LIST" | sed 's/ ::EXEC:: .*//')
-    SELECTED=$(printf '%s\n' "$DISPLAY_LIST" | fuzzel --dmenu --prompt="Keychords (Super+Space) ❯ " --width=84 --lines=18)
-    [ -z "$SELECTED" ] && exit 0
-    FULL_LINE=$(printf '%s\n' "$CHORD_LIST" | awk -v sel="$SELECTED" '{k=$0; sub(/ ::EXEC:: .*/, "", k); if (k == sel) {print; exit}}')
-    case "$FULL_LINE" in
-        *" ::EXEC:: "*)
-            CMD=${FULL_LINE#* ::EXEC:: }
-            PATH="$HOME/.local/bin:$PATH" setsid -f sh -c "$CMD" </dev/null >/dev/null 2>&1 || sh -c "$CMD" >/dev/null 2>&1 &
-            ;;
-    esac
-    exit 0
-fi
-
-LIST=$(awk '
-BEGIN {
-    in_kb = 0
+sub pretty_key {
+    my ($k) = @_;
+    $k =~ s/C-/Ctrl+/g;
+    $k =~ s/W-/Super+/g;
+    $k =~ s/A-/Alt+/g;
+    $k =~ s/S-/Shift+/g;
+    $k =~ s/Super_L/Super (Tap)/g;
+    return $k;
 }
-FNR == NR {
-    if (/<keyboard>/) { in_kb = 1; next }
-    if (/<\/keyboard>/) { in_kb = 0; next }
-    if (!in_kb) next
 
-    if (/<keybind /) {
-        if (match($0, /key="[^"]+"/)) {
-            k = substr($0, RSTART + 5, RLENGTH - 6)
-            gsub(/C-/, "Ctrl+", k)
-            gsub(/W-/, "Super+", k)
-            gsub(/A-/, "Alt+", k)
-            gsub(/S-/, "Shift+", k)
-            gsub(/Super_L/, "Super (Tap)", k)
+sub clean_disp {
+    my ($disp) = @_;
+    $disp =~ s{/home/[^/]+/\.local/bin/}{}g;
+    $disp =~ s/^toggle-run (?:fuzzel|menu|app \S+|win \S+|hud '[^']+'|hud "[^"]+") //;
+    return $disp;
+}
+
+sub run_fuzzel {
+    my ($prompt, $width, $lines, $input_str) = @_;
+    my $pid = CORE::open my $pipe_out, '-|';
+    return '' unless defined $pid;
+    if ($pid == 0) {
+        CORE::open my $in, '|-', 'fuzzel', '--dmenu', "--prompt=$prompt", "--width=$width", "--lines=$lines"
+            or POSIX::_exit(1);
+        print {$in} $input_str;
+        CORE::close $in;
+        POSIX::_exit(0);
+    }
+    local $/;
+    my $sel = <$pipe_out> // '';
+    CORE::close $pipe_out;
+    chomp $sel;
+    return $sel;
+}
+
+sub launch_detached {
+    my ($cmd) = @_;
+    my $pid = CORE::fork();
+    return unless defined $pid;
+    if ($pid == 0) {
+        setsid();
+        $ENV{PATH} = "$home/.local/bin:" . ($ENV{PATH} // '');
+        CORE::open STDIN, '<', '/dev/null';
+        CORE::open STDOUT, '>', '/dev/null';
+        CORE::open STDERR, '>', '/dev/null';
+        { exec 'sh', '-c', $cmd; }
+        POSIX::_exit(1);
+    }
+}
+
+my @chord_entries;
+if (-r $chords) {
+    open my $cfh, '<', $chords;
+    while (<$cfh>) {
+        chomp;
+        next if /^#/ || $_ eq '';
+        my @p = split /\t/, $_, 4;
+        next unless @p == 4;
+        my ($seq, $cat, $lbl, $cmd) = @p;
+        my $pretty = join(' -> ', 'Super+Space', split(//, $seq));
+        my $disp = sprintf('[chord]   %-24s | [%s] %s', $pretty, $cat, $lbl);
+        push @chord_entries, [ $disp, $cmd ];
+    }
+    close $cfh;
+}
+
+if (($ARGV[0] // '') eq '--chords') {
+    my $input = join("\n", map { $_->[0] } @chord_entries) . "\n";
+    my $sel = run_fuzzel('Keychords (Super+Space) ❯ ', 84, 18, $input);
+    exit 0 if $sel eq '';
+    for my $e (@chord_entries) {
+        if ($e->[0] eq $sel) {
+            launch_detached($e->[1]);
+            last;
         }
     }
-    if (/<action / && k != "") {
-        act = ""; cmd = ""; to = ""; dir = ""
-        if (match($0, /name="[^"]+"/)) act = substr($0, RSTART + 6, RLENGTH - 7)
-        if (match($0, /command="[^"]+"/)) cmd = substr($0, RSTART + 9, RLENGTH - 10)
-        if (match($0, /to="[^"]+"/)) to = substr($0, RSTART + 4, RLENGTH - 5)
-        if (match($0, /direction="[^"]+"/)) dir = substr($0, RSTART + 11, RLENGTH - 12)
+    exit 0;
+}
 
-        disp = cmd
-        gsub(/\/home\/[^\/]+\/\.local\/bin\//, "", disp)
-        sub(/^toggle-run (fuzzel|menu|app [^ ]+|win [^ ]+|hud '\''[^'\'']+'\''|hud "[^"]+") /, "", disp)
-
-        if (act == "Execute") {
-            printf "[labwc]   %-22s | %s ::EXEC:: %s\n", k, disp, cmd
-        } else if (act == "Reconfigure") {
-            printf "[labwc]   %-22s | Reload Config labwc ::EXEC:: labwc --reconfigure\n", k
-        } else {
-            extra = (to != "" ? " -> " to : (dir != "" ? " -> " dir : ""))
-            printf "[labwc]   %-22s | %s%s\n", k, act, extra
+my @rc_entries;
+if (-r $rc) {
+    open my $rfh, '<', $rc;
+    my $in_kb = 0;
+    my $cur_k = '';
+    while (<$rfh>) {
+        $in_kb = 1, next if /<keyboard>/;
+        $in_kb = 0, next if /<\/keyboard>/;
+        next unless $in_kb;
+        if (/<keybind / && /key="([^"]+)"/) {
+            $cur_k = pretty_key($1);
         }
-        k = ""
+        if (/<action / && $cur_k ne '') {
+            my ($act, $cmd, $to, $dir) = ('', '', '', '');
+            $act = $1 if /name="([^"]+)"/;
+            $cmd = $1 if /command="([^"]+)"/;
+            $to  = $1 if /to="([^"]+)"/;
+            $dir = $1 if /direction="([^"]+)"/;
+            if ($act eq 'Execute') {
+                my $disp = sprintf('[labwc]   %-22s | %s', $cur_k, clean_disp($cmd));
+                push @rc_entries, [ $disp, $cmd ];
+            } elsif ($act eq 'Reconfigure') {
+                my $disp = sprintf('[labwc]   %-22s | Reload Config labwc', $cur_k);
+                push @rc_entries, [ $disp, 'labwc --reconfigure' ];
+            } else {
+                my $extra = $to ne '' ? " -> $to" : ($dir ne '' ? " -> $dir" : '');
+                my $disp = sprintf('[labwc]   %-22s | %s%s', $cur_k, $act, $extra);
+                push @rc_entries, [ $disp, '' ];
+            }
+            $cur_k = '';
+        }
     }
-    next
+    close $rfh;
 }
-/^[[:space:]]*gesture[[:space:]]+/ {
-    gtype = $2 " " $3 " (" $4 "-jari)"
-    cmd = ""
-    for (i = 5; i <= NF; i++) cmd = cmd (i > 5 ? " " : "") $i
-    disp = cmd
-    gsub(/\/home\/[^\/]+\/\.local\/bin\//, "", disp)
-    sub(/^toggle-run (fuzzel|menu|app [^ ]+|win [^ ]+|hud '\''[^'\'']+'\''|hud "[^"]+") /, "", disp)
-    printf "[gesture] %-22s | %s ::EXEC:: %s\n", gtype, disp, cmd
+
+if (-r $gest) {
+    open my $gfh, '<', $gest;
+    while (<$gfh>) {
+        chomp;
+        if (/^\s*gesture\s+(\S+)\s+(\S+)\s+(\S+)\s+(.+)$/) {
+            my ($gtype, $cmd) = ("$1 $2 ($3-jari)", $4);
+            my $disp = sprintf('[gesture] %-22s | %s', $gtype, clean_disp($cmd));
+            push @rc_entries, [ $disp, $cmd ];
+        }
+    }
+    close $gfh;
 }
-' "$RC" "$GEST")
 
-INAPP="[tui-hub] Super+u -> 1..18        | NetMon/Ping/Disk/Share/KB/MPV/AI/Doctor ::EXEC:: /home/yusrTix/.local/bin/tui-hub
-[doctor]  ai-doctor              | Diagnosis Service Dinit, Kernel & Disk + AI ::EXEC:: /home/yusrTix/.local/bin/ai-doctor
-[auto]    auto-tidy / apply-sys  | Auto-Sort Downloads / Pasang Rule Udev+NM ::EXEC:: /home/yusrTix/.local/bin/auto-tidy
-[ai]      ai / aicmd / pipe|ai   | CLI AI Chat, Generate Command (+copy), Analisis Pipe ::EXEC:: /home/yusrTix/.local/bin/ai-ask --chat
-[rdp]     Super+F6               | Lepas/Ambil Grab Keyboard RDP (labwc) ::EXEC:: /home/yusrTix/.local/bin/rdp-winpro --pick
-[rdp]     Ctrl+Alt+Enter         | Toggle Fullscreen RDP (wlfreerdp3) ::EXEC:: /home/yusrTix/.local/bin/rdp-winpro --pick
-[foot]    Ctrl+Shift+C / V       | Copy / Paste Terminal ::EXEC:: footclient
-[foot]    Ctrl+Shift+R / F       | Reset / Search Scrollback ::EXEC:: footclient
-[yazi]    h j k l / / / q        | Navigasi / Cari / Keluar ::EXEC:: footclient --app-id=tui-yazi -e yazi
-[yazi]    Space / y / x / p      | Select / Copy / Cut / Paste ::EXEC:: footclient --app-id=tui-yazi -e yazi
-[micro]   Ctrl+S / Q / F / G     | Save / Quit / Find / Keybindings ::EXEC:: footclient --app-id=tui-micro -e micro
-[tmux]    Ctrl+B c / n / % / \"   | Tab Baru / Next / Split V / H ::EXEC:: /home/yusrTix/.local/bin/scratchpad
-[tmux]    Ctrl+B d / [           | Detach / Copy-Scroll Mode ::EXEC:: /home/yusrTix/.local/bin/scratchpad
-[sync]    dot-sync               | Backup Dotfiles ke ~/dotfiles & Git ::EXEC:: /home/yusrTix/.local/bin/dot-sync
-[clean]   clean-system           | Audit & Hapus Paket Mubazir / Orphan ::EXEC:: footclient --app-id=tui-small -e /home/yusrTix/.local/bin/clean-system"
+my @inapp = (
+    [ '[tui-hub] Super+u -> 1..18        | NetMon/Ping/Disk/Share/KB/MPV/AI/Doctor', "$home/.local/bin/tui-hub" ],
+    [ '[doctor]  ai-doctor              | Diagnosis Service Dinit, Kernel & Disk + AI', "$home/.local/bin/ai-doctor" ],
+    [ '[auto]    auto-tidy / apply-sys  | Auto-Sort Downloads / Pasang Rule Udev+NM', "$home/.local/bin/auto-tidy" ],
+    [ '[ai]      ai / aicmd / pipe|ai   | CLI AI Chat, Generate Command (+copy), Analisis Pipe', "$home/.local/bin/ai-ask --chat" ],
+    [ '[rdp]     Super+F6               | Lepas/Ambil Grab Keyboard RDP (labwc)', "$home/.local/bin/rdp-winpro --pick" ],
+    [ '[rdp]     Ctrl+Alt+Enter         | Toggle Fullscreen RDP (wlfreerdp3)', "$home/.local/bin/rdp-winpro --pick" ],
+    [ '[foot]    Ctrl+Shift+C / V       | Copy / Paste Terminal', 'footclient' ],
+    [ '[foot]    Ctrl+Shift+R / F       | Reset / Search Scrollback', 'footclient' ],
+    [ '[yazi]    h j k l / / / q        | Navigasi / Cari / Keluar', 'footclient --app-id=tui-yazi -e yazi' ],
+    [ '[yazi]    Space / y / x / p      | Select / Copy / Cut / Paste', 'footclient --app-id=tui-yazi -e yazi' ],
+    [ '[micro]   Ctrl+S / Q / F / G     | Save / Quit / Find / Keybindings', 'footclient --app-id=tui-micro -e micro' ],
+    [ '[tmux]    Ctrl+B c / n / % / "   | Tab Baru / Next / Split V / H', "$home/.local/bin/scratchpad" ],
+    [ '[tmux]    Ctrl+B d / [           | Detach / Copy-Scroll Mode', "$home/.local/bin/scratchpad" ],
+    [ '[sync]    dot-sync               | Backup Dotfiles ke ~/dotfiles & Git', "$home/.local/bin/dot-sync" ],
+    [ '[clean]   clean-system           | Audit & Hapus Paket Mubazir / Orphan', "footclient --app-id=tui-small -e $home/.local/bin/clean-system" ],
+);
 
-COMBINED=$(printf '%s\n%s\n%s\n' "$CHORD_LIST" "$LIST" "$INAPP" | awk 'NF')
-DISPLAY_LIST=$(printf '%s\n' "$COMBINED" | sed 's/ ::EXEC:: .*//')
-SELECTED=$(printf '%s\n' "$DISPLAY_LIST" | fuzzel --dmenu --prompt="Master Shortcuts ❯ " --width=82 --lines=18)
-[ -z "$SELECTED" ] && exit 0
+my @all = (@chord_entries, @rc_entries, @inapp);
+my $input = join("\n", map { $_->[0] } @all) . "\n";
+my $sel = run_fuzzel('Master Shortcuts ❯ ', 82, 18, $input);
+exit 0 if $sel eq '';
 
-FULL_LINE=$(printf '%s\n' "$COMBINED" | awk -v sel="$SELECTED" '{k=$0; sub(/ ::EXEC:: .*/, "", k); if (k == sel) {print; exit}}')
-case "$FULL_LINE" in
-    *" ::EXEC:: "*)
-        CMD=${FULL_LINE#* ::EXEC:: }
-        PATH="$HOME/.local/bin:$PATH" setsid -f sh -c "$CMD" >/dev/null 2>&1 || sh -c "$CMD" >/dev/null 2>&1 &
-        ;;
-esac
+for my $e (@all) {
+    if ($e->[0] eq $sel && $e->[1] ne '') {
+        launch_detached($e->[1]);
+        last;
+    }
+}

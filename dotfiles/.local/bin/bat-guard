@@ -1,54 +1,91 @@
-#!/bin/sh
-dimmed=0
-full_notified=0
-hot_notified=0
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use autodie;
+use POSIX qw(setsid);
 
-while :; do
-    for b in /sys/class/power_supply/BAT*; do
-        [ -r "$b/capacity" ] || continue
-        read -r bat < "$b/capacity"
-        read -r status < "$b/status"
-        if [ "$status" = "Discharging" ] && [ -n "$bat" ]; then
-            full_notified=0
-            if [ "$bat" -le 20 ] && [ "$dimmed" -eq 0 ]; then
-                cur_bri=$(brightnessctl -m 2>/dev/null | awk -F, '{gsub(/%/,"",$4); print $4}')
-                if [ -n "$cur_bri" ] && [ "$cur_bri" -gt 15 ] 2>/dev/null; then
-                    brightnessctl -q set 10% >/dev/null 2>&1 || true
-                    notify-send -u normal -r 998 -t 4000 "Mode Hemat (${bat}%)" "Layar diredupkan otomatis ke 10%"
-                fi
-                dimmed=1
-            fi
-            if [ "$bat" -le 15 ]; then
-                notify-send -u critical -r 998 "Baterai Lemah (${bat}%)" "Segera colokkan charger untuk menjaga umur baterai."
-                pw-play /usr/share/sounds/freedesktop/stereo/suspend-error.oga >/dev/null 2>&1 &
-            fi
-        else
-            dimmed=0
-            if [ -n "$bat" ] && [ "$bat" -ge 100 ] && [ "$full_notified" -eq 0 ]; then
-                full_notified=1
-                notify-send -u normal -r 969 -t 5000 "Baterai Penuh (100%)" "Cabut charger untuk menjaga umur baterai"
-            fi
-        fi
-        break
-    done
+my $dimmed        = 0;
+my $full_notified = 0;
+my $hot_notified  = 0;
 
-    for z in /sys/class/thermal/thermal_zone*; do
-        [ -r "$z/type" ] || continue
-        read -r ztype < "$z/type"
-        case "$ztype" in
-            x86_pkg_temp|TCPU)
-                read -r zval < "$z/temp"
-                tc=$((zval / 1000))
-                if [ "$tc" -gt 85 ] && [ "$hot_notified" -eq 0 ]; then
-                    hot_notified=1
-                    notify-send -u critical -r 974 -t 6000 "Suhu CPU Tinggi (${tc}°C)" "Periksa beban proses (Ctrl+Shift+Esc)"
-                elif [ "$tc" -le 78 ]; then
-                    hot_notified=0
-                fi
-                break
-                ;;
-        esac
-    done
+sub read_line_quiet {
+    my ($p) = @_;
+    return '' unless -r $p;
+    CORE::open my $fh, '<', $p or return '';
+    my $v = <$fh>;
+    CORE::close $fh;
+    return '' unless defined $v;
+    chomp $v;
+    return $v;
+}
 
-    sleep 60
-done
+sub spawn_sound {
+    my ($oga) = @_;
+    my $pid = CORE::fork();
+    return unless defined $pid;
+    if ($pid == 0) {
+        setsid();
+        CORE::open STDIN, '<', '/dev/null';
+        CORE::open STDOUT, '>', '/dev/null';
+        CORE::open STDERR, '>', '/dev/null';
+        { CORE::exec 'pw-play', $oga; }
+        POSIX::_exit(1);
+    }
+}
+
+while (1) {
+    for my $b (glob '/sys/class/power_supply/BAT*') {
+        my $bat = read_line_quiet("$b/capacity");
+        next if $bat eq '' || $bat !~ /^\d+$/;
+        my $status = read_line_quiet("$b/status");
+
+        if ($status eq 'Discharging') {
+            $full_notified = 0;
+            if ($bat <= 20 && $dimmed == 0) {
+                my $cur_bri = '';
+                if (CORE::open my $bfh, '-|', 'brightnessctl', '-m') {
+                    my $line = <$bfh> // '';
+                    CORE::close $bfh;
+                    my @cols = split /,/, $line;
+                    $cur_bri = $cols[3] // '';
+                    $cur_bri =~ s/%$//;
+                }
+                if ($cur_bri =~ /^\d+$/ && $cur_bri > 15) {
+                    CORE::system('brightnessctl', '-q', 'set', '10%');
+                    CORE::system('notify-send', '-u', 'normal', '-r', '998', '-t', '4000', "Mode Hemat (${bat}%)", 'Layar diredupkan otomatis ke 10%');
+                }
+                $dimmed = 1;
+            }
+            if ($bat <= 15) {
+                CORE::system('notify-send', '-u', 'critical', '-r', '998', "Baterai Lemah (${bat}%)", 'Segera colokkan charger untuk menjaga umur baterai.');
+                spawn_sound('/usr/share/sounds/freedesktop/stereo/suspend-error.oga');
+            }
+        } else {
+            $dimmed = 0;
+            if ($bat >= 100 && $full_notified == 0) {
+                $full_notified = 1;
+                CORE::system('notify-send', '-u', 'normal', '-r', '969', '-t', '5000', 'Baterai Penuh (100%)', 'Cabut charger untuk menjaga umur baterai');
+            }
+        }
+        last;
+    }
+
+    for my $z (glob '/sys/class/thermal/thermal_zone*') {
+        my $ztype = read_line_quiet("$z/type");
+        if ($ztype eq 'x86_pkg_temp' || $ztype eq 'TCPU') {
+            my $zval = read_line_quiet("$z/temp");
+            if ($zval =~ /^-?\d+$/) {
+                my $tc = int($zval / 1000);
+                if ($tc > 85 && $hot_notified == 0) {
+                    $hot_notified = 1;
+                    CORE::system('notify-send', '-u', 'critical', '-r', '974', '-t', '6000', "Suhu CPU Tinggi (${tc}°C)", 'Periksa beban proses (Ctrl+Shift+Esc)');
+                } elsif ($tc <= 78) {
+                    $hot_notified = 0;
+                }
+            }
+            last;
+        }
+    }
+
+    sleep 60;
+}

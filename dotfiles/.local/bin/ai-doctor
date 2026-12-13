@@ -1,50 +1,143 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use autodie;
 
-export AI_PROVIDER="kilocode"
-export AI_ROTATE_PROVIDERS="kilocode,powerbrain,pollinations,isou"
+my $provider = $ENV{AI_PROVIDER} // 'kilocode';
+my $rotate   = $ENV{AI_ROTATE_PROVIDERS} // 'kilocode,powerbrain,pollinations,isou';
+$ENV{AI_PROVIDER}         = $provider;
+$ENV{AI_ROTATE_PROVIDERS} = $rotate;
 
-collect_report() {
-    echo "=== DINIT SERVICES ==="
-    if dinitctl -s list >/dev/null 2>&1; then
-        dinitctl -s list | grep -E "FAILED|BROKEN|STOPPED" || echo "Semua service dinit normal"
-    elif sudo -n dinitctl -s list >/dev/null 2>&1; then
-        sudo -n dinitctl -s list | grep -E "FAILED|BROKEN|STOPPED" || echo "Semua service dinit normal"
-    else
-        echo "Perlu akses root / apply-sys-tuning untuk membaca /run/dinitctl"
-    fi
-
-    echo ""
-    echo "=== KERNEL ERRORS (dmesg) ==="
-    if dmesg -l err,crit -T >/dev/null 2>&1; then
-        dmesg -l err,crit -T | tail -n 20 || echo "Tidak ada error kernel"
-    elif sudo -n dmesg -l err,crit -T >/dev/null 2>&1; then
-        sudo -n dmesg -l err,crit -T | tail -n 20 || echo "Tidak ada error kernel"
-    else
-        echo "Perlu sysctl kernel.dmesg_restrict=0 (jalankan: sudo ~/.local/bin/apply-sys-tuning)"
-    fi
-
-    echo ""
-    echo "=== DISK & MEMORY ==="
-    df -h -x tmpfs -x devtmpfs
-    echo ""
-    free -h
+sub capture_cmd {
+    my (@cmd) = @_;
+    my $pid = CORE::open my $fh, '-|';
+    return (undef, 1) unless defined $pid;
+    if ($pid == 0) {
+        CORE::open STDERR, '>&', \*STDOUT;
+        { exec @cmd; }
+        exit 127;
+    }
+    local $/;
+    my $out = <$fh> // '';
+    CORE::close $fh;
+    my $rc = $? >> 8;
+    return ($out, $rc);
 }
 
-run_diag() {
-    local rep ans
-    echo "Mengumpulkan log sistem & menganalisis dengan AI ($AI_PROVIDER)..."
-    rep=$(collect_report)
-    ans=$(tgpt --provider "$AI_PROVIDER" --rotate "$AI_ROTATE_PROVIDERS" -q -w \
-        --preprompt "Anda AI System Doctor untuk Artix Linux (dinit, labwc Wayland, Intel i3, zram). Berikan diagnosis singkat dan perintah perbaikan tepat sasaran dalam Bahasa Indonesia." \
-        "Periksa laporan kesehatan sistem berikut, soroti masalah kritis jika ada, dan beri solusi singkat:
-
-$rep" 2>&1 | tr -d '\r')
-    printf '%s\n\n=== DIAGNOSIS & SOLUSI AI ===\n%s\n' "$rep" "$ans" | less -R
+sub read_line_quiet {
+    my ($p) = @_;
+    return '' unless -r $p;
+    CORE::open my $fh, '<', $p or return '';
+    my $v = <$fh>;
+    CORE::close $fh;
+    return '' unless defined $v;
+    chomp $v;
+    return $v;
 }
 
-if [ -t 0 ] && [ "${1:-}" = "--inline" ]; then
-    run_diag
-else
-    exec footclient --app-id=tui-ai --title="AI System Doctor" -e "$0" --inline
-fi
+sub collect_report {
+    my @rep;
+    push @rep, '=== DINIT SERVICES ===';
+    my ($d_out, $d_rc) = capture_cmd('dinitctl', '-s', 'list');
+    if ($d_rc != 0) {
+        ($d_out, $d_rc) = capture_cmd('sudo', '-n', 'dinitctl', '-s', 'list');
+    }
+    if ($d_rc == 0 && defined $d_out) {
+        my @bad = grep { /FAILED|BROKEN|STOPPED/ } split /\n/, $d_out;
+        push @rep, @bad ? join("\n", @bad) : 'Semua service dinit normal';
+    } else {
+        push @rep, 'Perlu akses root / apply-sys-tuning untuk membaca /run/dinitctl';
+    }
+
+    push @rep, '', '=== KERNEL ERRORS (dmesg) ===';
+    my ($k_out, $k_rc) = capture_cmd('dmesg', '-l', 'err,crit', '-T');
+    if ($k_rc != 0) {
+        ($k_out, $k_rc) = capture_cmd('sudo', '-n', 'dmesg', '-l', 'err,crit', '-T');
+    }
+    if ($k_rc == 0 && defined $k_out) {
+        my @lines = split /\n/, $k_out;
+        @lines = @lines[-20 .. -1] if @lines > 20;
+        push @rep, @lines ? join("\n", @lines) : 'Tidak ada error kernel';
+    } else {
+        push @rep, 'Perlu sysctl kernel.dmesg_restrict=0 (jalankan: sudo ~/.local/bin/apply-sys-tuning)';
+    }
+
+    push @rep, '', '=== KEY DINIT SERVICES (BOOT) ===';
+    for my $svc (qw(dnscrypt-proxy earlyoom thermald tlp zramen NetworkManager)) {
+        if (-l "/etc/dinit.d/boot.d/$svc") {
+            push @rep, "  [enabled] $svc";
+        } elsif (-e "/etc/dinit.d/$svc") {
+            push @rep, "  [disabled] $svc";
+        }
+    }
+
+    push @rep, '', '=== POWER, THERMAL & BATTERY ===';
+    for my $z (glob '/sys/class/thermal/thermal_zone*') {
+        my $zt = read_line_quiet("$z/type");
+        if ($zt eq 'x86_pkg_temp' || $zt eq 'TCPU') {
+            my $zv = read_line_quiet("$z/temp");
+            push @rep, "CPU Temp ($zt): " . int($zv / 1000) . '°C' if $zv =~ /^-?\d+$/;
+        }
+    }
+    for my $f (
+        glob('/sys/devices/platform/asus-nb-wmi/hwmon/hwmon*/fan1_input'),
+        glob('/sys/class/hwmon/hwmon*/fan1_input'),
+    ) {
+        my $fr = read_line_quiet($f);
+        if ($fr ne '') {
+            push @rep, "Fan RPM: $fr RPM";
+            last;
+        }
+    }
+    my $bat_cap = read_line_quiet('/sys/class/power_supply/BAT0/capacity');
+    if ($bat_cap ne '') {
+        my $bst = read_line_quiet('/sys/class/power_supply/BAT0/status') || '?';
+        my $blm = read_line_quiet('/sys/class/power_supply/BAT0/charge_control_end_threshold') || '?';
+        push @rep, "BAT0: ${bat_cap}% ($bst, limit ${blm}%)";
+    }
+    my $gov = read_line_quiet('/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor') || '?';
+    my $epp = read_line_quiet('/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference') || '?';
+    push @rep, "Governor/EPP: $gov / $epp";
+
+    push @rep, '', '=== DISK & MEMORY ===';
+    my ($df_out) = capture_cmd('df', '-h', '-x', 'tmpfs', '-x', 'devtmpfs');
+    push @rep, $df_out // '';
+    my ($fr_out) = capture_cmd('free', '-h');
+    push @rep, $fr_out // '';
+
+    return join("\n", @rep);
+}
+
+sub run_diag {
+    print "Mengumpulkan log sistem & menganalisis dengan AI ($provider)...\n";
+    my $rep = collect_report();
+    my $preprompt = 'Anda AI System Doctor untuk Artix Linux (dinit, labwc Wayland, Intel i3, zram). Berikan diagnosis singkat dan perintah perbaikan tepat sasaran dalam Bahasa Indonesia.';
+    my $prompt    = "Periksa laporan kesehatan sistem berikut, soroti masalah kritis jika ada, dan beri solusi singkat:\n\n$rep";
+
+    my ($ans, $rc) = capture_cmd(
+        'timeout', '30', 'tgpt',
+        '--provider', $provider,
+        '--rotate', $rotate,
+        '-q', '-w',
+        '--preprompt', $preprompt,
+        $prompt,
+    );
+    $ans //= '';
+    $ans =~ s/\r//g;
+    if ($rc != 0 || $ans !~ /\S/) {
+        $ans = '[AI tidak tersedia / timeout — periksa laporan sistem lokal di atas]';
+    }
+
+    if (CORE::open my $lfh, '|-', 'less', '-R') {
+        print {$lfh} "$rep\n\n=== DIAGNOSIS & SOLUSI AI ===\n$ans\n";
+        CORE::close $lfh;
+    } else {
+        print "$rep\n\n=== DIAGNOSIS & SOLUSI AI ===\n$ans\n";
+    }
+}
+
+if (-t STDIN && ($ARGV[0] // '') eq '--inline') {
+    run_diag();
+} else {
+    CORE::exec 'footclient', '--app-id=tui-ai', '--title=AI System Doctor', '-e', $0, '--inline';
+}

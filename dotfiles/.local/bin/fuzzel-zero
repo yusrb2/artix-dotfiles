@@ -1,19 +1,28 @@
-#!/bin/sh
-time_now=$(LC_TIME=C date +"%H:%M")
-bat=""
-status=""
-for b in /sys/class/power_supply/BAT*; do
-    [ -r "$b/capacity" ] || continue
-    read -r bat < "$b/capacity"
-    read -r status < "$b/status"
-    break
-done
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use autodie;
+use POSIX qw(strftime);
 
-if [ -n "$bat" ]; then
-    [ "$status" = "Charging" ] && icon="+" || icon=""
-    prompt="[$time_now | ${icon}${bat}%] ❯ "
-else
-    prompt="[$time_now] ❯ "
-fi
+my $old_lc = $ENV{LC_TIME};
+$ENV{LC_TIME} = 'C';
+my $time_now = strftime('%H:%M', localtime);
+if (defined $old_lc) { $ENV{LC_TIME} = $old_lc; } else { delete $ENV{LC_TIME}; }
 
-exec fuzzel --prompt="$prompt"
+my ($bat, $status) = ('', '');
+for my $b (glob '/sys/class/power_supply/BAT*') {
+    next unless -r "$b/capacity" && -r "$b/status";
+    open my $cfh, '<', "$b/capacity";
+    chomp($bat = <$cfh> // '');
+    close $cfh;
+    open my $sfh, '<', "$b/status";
+    chomp($status = <$sfh> // '');
+    close $sfh;
+    last;
+}
+
+my $prompt = $bat ne ''
+    ? "[$time_now | " . ($status eq 'Charging' ? '+' : '') . "${bat}%] ❯ "
+    : "[$time_now] ❯ ";
+
+exec 'fuzzel', "--prompt=$prompt";
