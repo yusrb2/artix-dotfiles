@@ -10,7 +10,27 @@ sub swayidle_running {
     return CORE::system('pgrep', '-u', ($ENV{USER} // 'yusrTix'), '-x', 'swayidle') == 0;
 }
 
+sub read_marker {
+    return '' unless -f $state;
+    CORE::open my $rfh, '<', $state or return '';
+    local $/;
+    my $txt = <$rfh> // '';
+    CORE::close $rfh;
+    $txt =~ s/^\s+|\s+$//g;
+    return $txt;
+}
+
 if (-f $state) {
+    my $kind = read_marker();
+    if ($kind eq 'auto') {
+        open my $fh, '>', $state;
+        print {$fh} "manual\n";
+        close $fh;
+        CORE::system('pkill', '-u', ($ENV{USER} // 'yusrTix'), '-x', 'swayidle');
+        system('notify-send', '-r', '985', '-t', '3000', 'Caffeine: MANUAL (AKTIF)', 'Diubah dari auto-caffeine ke mode manual');
+        exit 0;
+    }
+
     unlink $state;
     if (!-f '/tmp/focus-mode.active' && !swayidle_running()) {
         my $pid = CORE::fork();
@@ -20,7 +40,7 @@ if (-f $state) {
             CORE::open STDOUT, '>', '/dev/null';
             CORE::open STDERR, '>', '/dev/null';
             {
-                exec 'swayidle', '-w',
+                CORE::exec 'swayidle', '-w',
                     'timeout', '300', 'gtklock -d',
                     'timeout', '600', 'wlopm --off *', 'resume', 'wlopm --on *',
                     'timeout', '900', 'loginctl suspend',
@@ -33,6 +53,7 @@ if (-f $state) {
     system('notify-send', '-r', '985', '-t', '3000', 'Caffeine: NONAKTIF', 'Auto-lock & suspend kembali aktif');
 } else {
     open my $fh, '>', $state;
+    print {$fh} "manual\n";
     close $fh;
     {
         CORE::system('pkill', '-u', ($ENV{USER} // 'yusrTix'), '-x', 'swayidle');
