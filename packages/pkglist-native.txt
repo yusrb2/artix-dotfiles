@@ -40,6 +40,7 @@ grim
 grub
 gtklock
 hblock
+hyprpicker
 imv
 intel-media-driver
 jdk21-openjdk
