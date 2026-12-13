@@ -3,10 +3,115 @@ use strict;
 use warnings;
 use autodie;
 use IPC::Open2;
+use JSON::PP qw(decode_json);
 use POSIX qw(setsid);
 
+my $home       = $ENV{HOME} // '/home/yusrTix';
+my $runtime    = $ENV{XDG_RUNTIME_DIR} // "/run/user/$<";
+my $flowd_sock = "$runtime/flowd.sock";
+my $flowdctl   = "$home/.local/bin/flowdctl";
 my $state_file = '/tmp/quick-timer.state';
 my $arg        = $ARGV[0] // '';
+
+sub flowd_available {
+    return -S $flowd_sock && -x $flowdctl;
+}
+
+sub flowd_status_json {
+    return undef unless flowd_available();
+    CORE::open my $fh, '-|', $flowdctl, 'status', '--json' or return undef;
+    local $/;
+    my $raw = <$fh> // '';
+    CORE::close $fh;
+    my $data = eval { decode_json($raw) };
+    return ref($data) eq 'HASH' ? $data : undef;
+}
+
+if (flowd_available()) {
+    if ($arg eq 'cancel' || $arg eq 'stop') {
+        my $st = flowd_status_json();
+        if ($st && $st->{active}) {
+            my $lbl = $st->{label} // 'sesi';
+            CORE::system($flowdctl, 'stop');
+            CORE::system('notify-send', '-r', '975', '-t', '2500', 'Quick Timer', "Timer ($lbl) dibatalkan.");
+        } else {
+            CORE::system('notify-send', '-r', '975', '-t', '2500', 'Quick Timer', 'Tidak ada timer aktif.');
+        }
+        exit 0;
+    } elsif ($arg eq 'status') {
+        my $st = flowd_status_json();
+        if ($st && $st->{active}) {
+            my $rem = int($st->{remaining_secs} // 0);
+            my $lbl = $st->{label} // $st->{mode} // 'aktif';
+            if (($st->{total_secs} // 0) > 0) {
+                my $fmt = sprintf('%02d:%02d', int($rem / 60), $rem % 60);
+                CORE::system('notify-send', '-r', '975', '-t', '3500', 'Quick Timer', "Sisa waktu: $fmt ($lbl)");
+            } else {
+                CORE::system('notify-send', '-r', '975', '-t', '3500', 'Quick Timer', "Mode aktif: $lbl (tanpa batas waktu)");
+            }
+        } else {
+            CORE::system('notify-send', '-r', '975', '-t', '2500', 'Quick Timer', 'Tidak ada timer aktif.');
+        }
+        exit 0;
+    }
+
+    if ($arg eq '') {
+        my $st = flowd_status_json();
+        if ($st && $st->{active} && ($st->{total_secs} // 0) > 0) {
+            my $rem = int($st->{remaining_secs} // 0);
+            my $lbl = $st->{label} // 'Focus';
+            my $menu = sprintf("Sisa Waktu: %02d:%02d (%s)\nBatalkan Timer\nTutup\n", int($rem / 60), $rem % 60, $lbl);
+            my $act = '';
+            {
+                my ($out_fh, $in_fh);
+                my $pid = eval { open2($out_fh, $in_fh, 'fuzzel', '--dmenu', '--prompt=Timer Aktif ❯ ', '--width=44', '--lines=3') };
+                if ($pid) {
+                    print {$in_fh} $menu;
+                    CORE::close $in_fh;
+                    local $/;
+                    $act = <$out_fh> // '';
+                    CORE::close $out_fh;
+                    waitpid($pid, 0);
+                    chomp $act;
+                }
+            }
+            if ($act eq 'Batalkan Timer') {
+                CORE::system($flowdctl, 'stop');
+                CORE::system('notify-send', '-r', '975', '-t', '2500', 'Quick Timer', "Timer ($lbl) dibatalkan.");
+            }
+            exit 0;
+        }
+    }
+
+    my $mins = 0;
+    if ($arg =~ /^\d+$/ && $arg > 0) {
+        $mins = int($arg);
+    } else {
+        my $choice = '';
+        {
+            my ($out_fh, $in_fh);
+            my $pid = eval { open2($out_fh, $in_fh, 'fuzzel', '--dmenu', '--prompt=Timer (menit / preset) ❯ ', '--width=36', '--lines=4') };
+            exit 0 unless $pid;
+            print {$in_fh} "5m  (Break Singkat)\n15m (Review Tiket)\n25m (Pomodoro)\n45m (Deep Work)\n";
+            CORE::close $in_fh;
+            local $/;
+            $choice = <$out_fh> // '';
+            CORE::close $out_fh;
+            waitpid($pid, 0);
+            chomp $choice;
+        }
+        exit 0 if $choice eq '';
+        $mins = int($1) if $choice =~ /^(\d+)/;
+    }
+
+    exit 0 unless $mins > 0;
+    if ($mins == 5) {
+        CORE::system($flowdctl, 'break', '5', 'Break Singkat');
+    } else {
+        CORE::system($flowdctl, 'focus', "$mins", "$mins menit");
+    }
+    exit 0;
+}
 
 sub read_state {
     return () unless -f $state_file;
@@ -124,7 +229,7 @@ if ($bg_pid == 0) {
     CORE::system('notify-send', '-u', 'critical', '-t', '0', '-a', 'Quick Timer', "Waktu Habis ($label)", 'Klik untuk menutup pengingat ini');
     my $snd = CORE::fork();
     if (defined $snd && $snd == 0) {
-        { exec 'pw-play', '/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga'; }
+        { CORE::exec 'pw-play', '/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga'; }
         POSIX::_exit(1);
     }
     POSIX::_exit(0);

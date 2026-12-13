@@ -4,7 +4,11 @@ use warnings;
 use autodie;
 use POSIX qw(strftime);
 
-my $mode = $ARGV[0] // 'all';
+my $mode       = $ARGV[0] // 'all';
+my $home       = $ENV{HOME} // '/home/yusrTix';
+my $runtime    = $ENV{XDG_RUNTIME_DIR} // "/run/user/$<";
+my $flowd_sock = "$runtime/flowd.sock";
+my $flowdctl   = "$home/.local/bin/flowdctl";
 
 sub read_first_line {
     my ($path) = @_;
@@ -129,7 +133,27 @@ sub get_mem {
         }
         close $sfh;
     }
-    return ($mem_line, $mem_short, $zram_line, $swap_line);
+
+    my $psi_some = 'N/A';
+    if (-r '/proc/pressure/memory' && CORE::open my $pfh, '<', '/proc/pressure/memory') {
+        while (<$pfh>) {
+            if (/^some\s+avg10=([0-9.]+)/) {
+                $psi_some = "$1%";
+                last;
+            }
+        }
+        CORE::close $pfh;
+    }
+
+    return ($mem_line, $mem_short, $zram_line, $swap_line, $psi_some);
+}
+
+sub get_flow_status {
+    return '' unless -S $flowd_sock && -x $flowdctl;
+    my $out = run_capture($flowdctl, 'status');
+    chomp $out;
+    return '' if $out eq '' || $out =~ /^IDLE\b/ || $out =~ /^ERR /;
+    return $out;
 }
 
 my $old_lc = $ENV{LC_TIME};
@@ -146,19 +170,21 @@ if ($mode eq 'power') {
     my $body = "Interface: $net_str\nDNS: $dns_list\n$vpn_str";
     system('notify-send', '-a', 'Status Jaringan', '-r', '999', '-t', '5500', "Network ($now)", $body);
 } elsif ($mode eq 'mem') {
-    my ($mem_line, undef, $zram_line, $swap_line) = get_mem();
-    my $body = "RAM: $mem_line\nZRAM: $zram_line\nSwapfile: $swap_line";
-    system('notify-send', '-a', 'Status Memori', '-r', '999', '-t', '5500', "Memory & Swap ($now)", $body);
+    my ($mem_line, undef, $zram_line, $swap_line, $psi_some) = get_mem();
+    my $body = "RAM: $mem_line\nZRAM: $zram_line | Swapfile: $swap_line\nPSI Mem (some avg10): $psi_some";
+    system('notify-send', '-a', 'Status Memori', '-r', '999', '-t', '5500', "Memory & PSI ($now)", $body);
 } else {
     my ($net_str, $dns_list, $vpn_str) = get_net();
     my ($temp_c, undef, $bat, $bstat) = get_power();
-    my (undef, $mem_short) = get_mem();
+    my (undef, $mem_short, undef, undef, $psi_some) = get_mem();
     my $vol_raw = run_capture('wpctl', 'get-volume', '@DEFAULT_AUDIO_SINK@');
     my $vol = '0%';
     if ($vol_raw =~ /Volume:\s+([0-9.]+)/) {
         $vol = int($1 * 100) . '%';
     }
     $vol .= ' (M)' if $vol_raw =~ /MUTED/;
-    my $body = "Net: $net_str\nDNS: $dns_list | $vpn_str\nCPU: $temp_c | RAM: $mem_short | Vol: $vol\nBat: ${bat}% ($bstat)";
+    my $body = "Net: $net_str\nDNS: $dns_list | $vpn_str\nCPU: $temp_c | RAM: $mem_short (PSI $psi_some) | Vol: $vol\nBat: ${bat}% ($bstat)";
+    my $flow = get_flow_status();
+    $body .= "\nFlow: $flow" if $flow ne '';
     system('notify-send', '-a', 'Status Sistem', '-r', '999', '-t', '5500', $now, $body);
 }

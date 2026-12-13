@@ -1,5 +1,6 @@
 #!/bin/sh
 /home/yusrTix/.local/bin/dot-sync --quiet >/dev/null 2>&1 || true
+dinitctl --user shutdown >/dev/null 2>&1 || true
 
 # Hentikan daemon sesi Wayland agar tidak menumpuk saat restart/re-login labwc
 for proc in swayidle wlsunset swaybg mako waycorner kanshi wob udiskie libinput-gestures wl-paste; do

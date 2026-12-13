@@ -5,6 +5,25 @@ use autodie;
 use POSIX qw(setsid);
 use Time::HiRes qw(usleep);
 
+my $home       = $ENV{HOME} // '/home/yusrTix';
+my $runtime    = $ENV{XDG_RUNTIME_DIR} // "/run/user/$<";
+my $flowd_sock = "$runtime/flowd.sock";
+my $flowdctl   = "$home/.local/bin/flowdctl";
+
+if (-S $flowd_sock && -x $flowdctl) {
+    if (CORE::open my $fh, '-|', $flowdctl, 'status') {
+        local $/;
+        my $st = <$fh> // '';
+        CORE::close $fh;
+        if ($st =~ /^IDLE\b/) {
+            CORE::system($flowdctl, 'focus', '0', 'Deep Work');
+        } elsif ($st =~ /\S/) {
+            CORE::system($flowdctl, 'stop');
+        }
+        exit 0 if $? == 0;
+    }
+}
+
 my $state = '/tmp/focus-mode.active';
 
 sub swayidle_running {
@@ -24,7 +43,7 @@ if (-f $state) {
             CORE::open STDOUT, '>', '/dev/null';
             CORE::open STDERR, '>', '/dev/null';
             {
-                exec 'swayidle', '-w',
+                CORE::exec 'swayidle', '-w',
                     'timeout', '300', 'gtklock -d',
                     'timeout', '600', 'wlopm --off *', 'resume', 'wlopm --on *',
                     'timeout', '900', 'loginctl suspend',

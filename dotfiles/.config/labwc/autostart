@@ -48,9 +48,10 @@ run_once_bin swayidle -w \
     before-sleep 'gtklock -d' \
     after-resume 'wlopm --on *'
 
-run_once_pat '/.local/bin/bat-guard' /home/yusrTix/.local/bin/bat-guard
+# Digantikan oleh sys-guardd (user dinit service)
+mkdir -p "$HOME/.local/state/dinit"
+run_once_pat 'dinit --user' dinit --user --quiet -d "$HOME/.config/dinit.d" -p "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/dinitctl" -l "$HOME/.local/state/dinit/dinit.log"
 run_once_pat '/.local/bin/net-watch' /home/yusrTix/.local/bin/net-watch
-run_once_pat '/.local/bin/auto-tidy' /home/yusrTix/.local/bin/auto-tidy
 /home/yusrTix/.local/bin/auto-init >/dev/null 2>&1 &
 run_once_pat 'gnome-keyring-daemon' gnome-keyring-daemon --start --components=secrets
 
