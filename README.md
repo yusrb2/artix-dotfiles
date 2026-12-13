@@ -1,16 +1,19 @@
 # artix-dotfiles
 
-Konfigurasi **Artix Linux (`dinit`, systemd-free)** + **Wayland (`labwc`)** beserta tuning daya, baterai, dan thermal untuk laptop Intel Tiger Lake (ASUS VivoBook X415EA).
+System and user configuration repository for **Artix Linux (`dinit`, systemd-free)** running the **`labwc`** Wayland compositor, including power/thermal tuning and `~/.local/bin` utility scripts.
 
-## Struktur Repositori
+## Repository Structure
 
-- `dotfiles/` — Konfigurasi user-space (`labwc`, `foot`, `fuzzel`, `mako`, `wob`, `waycorner`, `pipewire`, `wireplumber`, `bottom`, `cava`, `micro`, `.bashrc`, `.bash_profile`, dan 38 skrip `~/.local/bin/`).
-- `system/` — Mirror `/etc/` (TLP, `sysctl.d`, `zramen`, `elogind`, `modprobe.d`, `udev`) dan `/usr/local/bin/bt-fast-latency`.
-- `packages/` — Daftar paket repo resmi (`pkglist-native.txt`), AUR (`pkglist-aur.txt`), dan service boot `dinit` (`dinit-services.txt`).
-- `scripts/sync-dotfiles.sh` — Skrip sinkronisasi rutin dengan proteksi anti-secret dan penjaga file tersanitasi.
-- `install.sh` — Installer idempoten berbasis terminal.
+```text
+artix-dotfiles/
+├── dotfiles/    # User configs (.bashrc, .bash_profile, ~/.config/*, ~/.local/bin/*)
+├── system/      # Mirror of /etc/ (TLP, sysctl.d, zramen, elogind, modprobe.d, udev) and /usr/local/bin/
+├── packages/    # Official package list (pkglist-native.txt), AUR list (pkglist-aur.txt), and dinit boot services
+├── scripts/     # Repository maintenance scripts (sync-dotfiles.sh)
+└── install.sh   # Idempotent terminal installer
+```
 
-## Instalasi Cepat (Artix Linux Baru)
+## Quick Installation
 
 ```bash
 git clone https://github.com/yusrb2/artix-dotfiles.git ~/artix-dotfiles
@@ -18,23 +21,39 @@ cd ~/artix-dotfiles
 ./install.sh
 ```
 
-### Opsi `install.sh`
+`install.sh` backs up any existing conflicting files to `~/.backup-dotfiles-<timestamp>` before creating symlinks, prompts for confirmation before running `sudo`, validates script syntax, and enables `dinit` services.
 
-| Flag | Fungsi |
+### Installer Flags
+
+| Flag | Description |
 | :--- | :--- |
-| `--all` | Jalankan seluruh tahap: paket, dotfiles, sistem, verifikasi *(default)* |
-| `--packages` | Instal paket native via `pacman -S --needed` (+ opsi `paru`/`yay` untuk AUR) |
-| `--dotfiles` | Buat symlink ke `$HOME` dengan backup otomatis ke `~/.backup-dotfiles-<tgl>` |
-| `--system` | Salin file ke `/etc/` & `/usr/local/bin/`, reload `sysctl`/`udev`, aktifkan service `dinit` |
-| `--dry-run` | Simulasi seluruh langkah tanpa menulis file atau menjalankan `sudo` |
-| `-y`, `--yes` | Lewati prompt konfirmasi interaktif |
+| `--all` | Run all stages: packages, dotfiles, system config, and verification (default) |
+| `--packages` | Install native packages via `pacman -S --needed` and prompt/instruct for AUR packages |
+| `--dotfiles` | Symlink `dotfiles/` into `$HOME` with automatic backup and executable permissions |
+| `--system` | Install `system/` files into `/etc/` and `/usr/local/bin/`, reload `sysctl`/`udev`, and enable `dinit` services |
+| `--dry-run` | Print planned actions without modifying files or invoking `sudo` |
+| `-y`, `--yes` | Skip interactive `sudo` confirmation prompts |
+| `-h`, `--help` | Show usage information |
 
-## Catatan Keamanan & Kustomisasi
+## Routine Synchronization
 
-- **Zero Secrets**: Repository ini tidak menyimpan SSH key, token API, riwayat shell, `micro/buffers/`, `tui-rdp-hosts.tsv`, maupun binary besar (`tgpt`, `voice-core`, `voice-wake`).
-- **Variabel Lingkungan Skrip Kantor**: `rdp-winpro`, `net-watch`, `text-expand`, dan `work-mode` sudah disanitasi memakai env var (`OFFICE_SERVER_IP`, `OFFICE_SUBNET_REGEX`, `RDP_HOST`, `RDP_DOMAIN`, `RDP_USER`). Anda dapat mengaturnya di `~/.bashrc` atau environment lokal sesuai jaringan Anda.
-- **Sinkronisasi Rutin**:
-  ```bash
-  ./scripts/sync-dotfiles.sh
-  ```
-  Skrip ini otomatis menyegarkan daftar paket & service `dinit`, melewati 4 file tersanitasi di atas agar tidak tertimpa, memindai kebocoran secret, lalu melakukan commit & push ke `main`.
+To pull updated local configs, refresh package and `dinit` service lists, scan for accidental secrets, commit, and push to `main`:
+
+```bash
+./scripts/sync-dotfiles.sh
+```
+
+Available flags: `--no-commit`, `--no-push`, `--dry-run`.
+
+### Sanitized Scripts & Exclusions
+
+- **Sanitized Environment Variables**: `rdp-winpro`, `net-watch`, `text-expand`, and `work-mode` are sanitized in this repository using environment variables (`OFFICE_SERVER_IP`, `OFFICE_SUBNET_REGEX`, `RDP_HOST`, `RDP_DOMAIN`, `RDP_USER`). Set these locally in `~/.bashrc` or your environment as needed. `sync-dotfiles.sh` explicitly skips overwriting these four files so local values are never pushed.
+- **Excluded Data**: SSH/GPG keys, credentials, shell history, `micro/buffers/`, `tui-rdp-hosts.tsv`, browser/IDE profiles, and compiled binaries (`tgpt`, `voice-core`, `voice-wake`) are excluded via allowlists and `.gitignore`.
+
+## Requirements & Hardware Notes
+
+- **OS & Init**: Artix Linux with **`dinit`** and **`elogind`** (no `systemd`). Service management relies strictly on `dinitctl`.
+- **Target Hardware (`/etc/` defaults)**: Tuned for an **Intel Tiger Lake** laptop (**ASUS VivoBook X415EA**):
+  - `system/etc/tlp.d/01-intel-ultra.conf`: Configures `intel_pstate` (`powersave` governor with EPP `balance_performance` on AC / `balance_power` on battery), `MEM_SLEEP_ON_BAT=deep`, `STOP_CHARGE_THRESH_BAT0=80` (ASUS battery threshold), and USB autosuspend exclusions for audio, Bluetooth, and wireless HID receivers.
+  - `packages/dinit-services.txt` & `system/etc/dinit.d/config/zramen.conf`: Enables `thermald`, `tlp`, and `zramen` (`zstd` at 75% RAM).
+  - Review or omit `--system` if deploying on non-Intel or non-ASUS hardware.
