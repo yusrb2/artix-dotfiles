@@ -1,0 +1,12 @@
+antigravity-ide
+astroterm-bin
+battop-bin
+google-chrome
+libinput-gestures
+materia-theme-git
+ncpamixer
+phinger-cursors
+tela-circle-icon-theme-git
+ttf-google-fonts-typewolf
+ttf-google-sans
+visual-studio-code-bin

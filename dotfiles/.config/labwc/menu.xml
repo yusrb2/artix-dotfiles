@@ -1,0 +1,14 @@
+<?xml version="1.0" ?>
+<openbox_menu>
+<menu id="root-menu" label="">
+  <item label="Web Browser"><action name="Execute" command="zen-browser"/></item>
+  <item label="Terminal"><action name="Execute" command="footclient"/></item>
+  <item label="TUI Ecosystem"><action name="Execute" command="/home/yusrTix/.local/bin/toggle-run menu /home/yusrTix/.local/bin/tui-hub"/></item>
+  <item label="RDP Manager"><action name="Execute" command="/home/yusrTix/.local/bin/toggle-run menu /home/yusrTix/.local/bin/rdp-winpro --pick"/></item>
+  <item label="IT Quick-Tools"><action name="Execute" command="/home/yusrTix/.local/bin/toggle-run menu /home/yusrTix/.local/bin/net-diag"/></item>
+  <item label="Clean System"><action name="Execute" command="footclient --app-id=tui-small -e /home/yusrTix/.local/bin/clean-system"/></item>
+  <item label="Reconfigure"><action name="Reconfigure"/></item>
+  <item label="Search"><action name="Execute" command="/home/yusrTix/.local/bin/toggle-run menu /home/yusrTix/.local/bin/fuzzel-zero"/></item>
+  <item label="Exit"><action name="Exit"/></item>
+</menu>
+</openbox_menu>

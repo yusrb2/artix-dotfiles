@@ -1,0 +1,4 @@
+#!/bin/sh
+txt=$(printf '' | fuzzel --dmenu --prompt="Pin Note ❯ " --width=48 --lines=0)
+[ -z "$txt" ] && exit 0
+notify-send -u critical -t 0 -a "Pinned Note" "Catatan Tersemat" "$txt"

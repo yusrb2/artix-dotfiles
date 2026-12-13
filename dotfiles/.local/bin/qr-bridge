@@ -1,0 +1,34 @@
+#!/bin/sh
+if [ "$1" = "--scan" ]; then
+    if ! command -v zbarimg >/dev/null 2>&1; then
+        notify-send -u normal -r 979 -t 4000 "QR Scan" "Pasang zbar: sudo pacman -S zbar"
+        exit 1
+    fi
+    geom=$(slurp 2>/dev/null)
+    [ -z "$geom" ] && exit 0
+    res=$(grim -g "$geom" - | zbarimg --raw -q - 2>/dev/null | sed 's/[[:space:]]*$//')
+    if [ -n "$res" ]; then
+        printf '%s' "$res" | wl-copy
+        notify-send -r 979 -t 4500 "QR Terbaca (Disalin)" "$res"
+    else
+        notify-send -r 979 -t 2500 "QR Scan" "Tidak ada QR terdeteksi"
+    fi
+    exit 0
+fi
+
+clip=$(wl-paste -n 2>/dev/null)
+if [ -z "$clip" ]; then
+    notify-send -r 979 -t 2500 "QR Bridge" "Clipboard kosong."
+    exit 0
+fi
+
+if ! command -v qrencode >/dev/null 2>&1; then
+    notify-send -u normal -r 979 -t 4000 "QR Bridge" "Pasang qrencode: sudo pacman -S qrencode"
+    exit 1
+fi
+
+exec footclient --app-id=tui-qr --title="QR Bridge" -e sh -c '
+    qrencode -t ANSIUTF8 "$1"
+    printf "\n%s\n\nTekan Enter atau Super+q untuk menutup..." "$1"
+    read -r _
+' _ "$clip"

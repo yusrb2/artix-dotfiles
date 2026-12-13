@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+QUIET=0
+[ "${1:-}" = "--quiet" ] && QUIET=1
+
+DEST="${DOTFILES_DIR:-$HOME/dotfiles}"
+mkdir -p "$DEST/.config" "$DEST/.local/bin" "$DEST/home" "$DEST/notes"
+
+copy_dir() {
+    local src="$1" dst="$2"
+    [ -e "$src" ] || return 0
+    mkdir -p "$dst"
+    if command -v rsync >/dev/null 2>&1; then
+        rsync -a --delete \
+            --exclude='*secret*' --exclude='*token*' --exclude='*.key' --exclude='_backup*' \
+            "$src/" "$dst/"
+    else
+        rm -rf "$dst"
+        mkdir -p "$dst"
+        tar -C "$src" \
+            --exclude='*secret*' --exclude='*token*' --exclude='*.key' --exclude='_backup*' \
+            -cf - . | tar -C "$dst" -xf -
+    fi
+}
+
+for d in labwc foot fuzzel mako wob waycorner pipewire wireplumber _sys_setup; do
+    copy_dir "$HOME/.config/$d" "$DEST/.config/$d"
+done
+copy_dir "$HOME/.local/bin" "$DEST/.local/bin"
+copy_dir "$HOME/notes" "$DEST/notes"
+copy_dir "$HOME/Notes" "$DEST/Notes"
+
+for f in .bashrc .bash_profile; do
+    [ -f "$HOME/$f" ] && cp -a "$HOME/$f" "$DEST/home/$f"
+done
+
+[ -f "$HOME/.config/libinput-gestures.conf" ] && cp -a "$HOME/.config/libinput-gestures.conf" "$DEST/.config/"
+[ -f "$HOME/.config/tui-rdp-hosts.tsv" ] && cp -a "$HOME/.config/tui-rdp-hosts.tsv" "$DEST/.config/"
+
+cd "$DEST"
+if [ ! -d .git ]; then
+    git init >/dev/null 2>&1
+fi
+
+if [ -n "$(git status --porcelain)" ]; then
+    git add -A
+    git commit -m "dot-sync: $(date +'%Y-%m-%d %H:%M:%S')" >/dev/null 2>&1
+    if git remote get-url origin >/dev/null 2>&1; then
+        git push -u origin HEAD >/dev/null 2>&1 || true
+    fi
+    [ "$QUIET" -eq 0 ] && notify-send -r 983 -t 3000 "Dot-Sync" "Perubahan disinkronkan & di-commit ke $DEST"
+else
+    [ "$QUIET" -eq 0 ] && notify-send -r 983 -t 2500 "Dot-Sync" "Tidak ada perubahan baru di $DEST"
+fi

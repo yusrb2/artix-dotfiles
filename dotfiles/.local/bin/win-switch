@@ -1,0 +1,13 @@
+#!/bin/sh
+if command -v lswt >/dev/null 2>&1; then
+    list=$(lswt -t 2>/dev/null | awk 'NR>1 && NF>0 {print}')
+    [ -z "$list" ] && exit 0
+    lines=$(printf '%s\n' "$list" | wc -l)
+    [ "$lines" -gt 14 ] && lines=14
+    sel=$(printf '%s\n' "$list" | fuzzel --dmenu --prompt="Window Switcher ❯ " --width=68 --lines="$lines")
+    [ -z "$sel" ] && exit 0
+    app=${sel%% *}
+    wlrctl window focus "app_id:$app" 2>/dev/null || wlrctl window focus "title:$sel" 2>/dev/null
+else
+    wtype -M alt -k Tab -m alt
+fi

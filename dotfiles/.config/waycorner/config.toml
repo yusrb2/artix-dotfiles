@@ -1,0 +1,17 @@
+[top-left]
+locations = ["top_left"]
+size = 10
+timeout_ms = 200
+command = ["/home/yusrTix/.local/bin/toggle-run", "menu", "/home/yusrTix/.local/bin/fuzzel-zero"]
+
+[top-right]
+locations = ["top_right"]
+size = 10
+timeout_ms = 200
+command = ["/home/yusrTix/.local/bin/toggle-run", "hud", "Status Sistem", "/home/yusrTix/.local/bin/sys-status"]
+
+[bottom-left]
+locations = ["bottom_left"]
+size = 10
+timeout_ms = 200
+command = ["/home/yusrTix/.local/bin/toggle-run", "win", "scratchpad", "/home/yusrTix/.local/bin/scratchpad"]

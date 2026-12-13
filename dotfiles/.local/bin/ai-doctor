@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export AI_PROVIDER="kilocode"
+export AI_ROTATE_PROVIDERS="kilocode,powerbrain,pollinations,isou"
+
+collect_report() {
+    echo "=== DINIT SERVICES ==="
+    if dinitctl -s list >/dev/null 2>&1; then
+        dinitctl -s list | grep -E "FAILED|BROKEN|STOPPED" || echo "Semua service dinit normal"
+    elif sudo -n dinitctl -s list >/dev/null 2>&1; then
+        sudo -n dinitctl -s list | grep -E "FAILED|BROKEN|STOPPED" || echo "Semua service dinit normal"
+    else
+        echo "Perlu akses root / apply-sys-tuning untuk membaca /run/dinitctl"
+    fi
+
+    echo ""
+    echo "=== KERNEL ERRORS (dmesg) ==="
+    if dmesg -l err,crit -T >/dev/null 2>&1; then
+        dmesg -l err,crit -T | tail -n 20 || echo "Tidak ada error kernel"
+    elif sudo -n dmesg -l err,crit -T >/dev/null 2>&1; then
+        sudo -n dmesg -l err,crit -T | tail -n 20 || echo "Tidak ada error kernel"
+    else
+        echo "Perlu sysctl kernel.dmesg_restrict=0 (jalankan: sudo ~/.local/bin/apply-sys-tuning)"
+    fi
+
+    echo ""
+    echo "=== DISK & MEMORY ==="
+    df -h -x tmpfs -x devtmpfs
+    echo ""
+    free -h
+}
+
+run_diag() {
+    local rep ans
+    echo "Mengumpulkan log sistem & menganalisis dengan AI ($AI_PROVIDER)..."
+    rep=$(collect_report)
+    ans=$(tgpt --provider "$AI_PROVIDER" --rotate "$AI_ROTATE_PROVIDERS" -q -w \
+        --preprompt "Anda AI System Doctor untuk Artix Linux (dinit, labwc Wayland, Intel i3, zram). Berikan diagnosis singkat dan perintah perbaikan tepat sasaran dalam Bahasa Indonesia." \
+        "Periksa laporan kesehatan sistem berikut, soroti masalah kritis jika ada, dan beri solusi singkat:
+
+$rep" 2>&1 | tr -d '\r')
+    printf '%s\n\n=== DIAGNOSIS & SOLUSI AI ===\n%s\n' "$rep" "$ans" | less -R
+}
+
+if [ -t 0 ] && [ "${1:-}" = "--inline" ]; then
+    run_diag
+else
+    exec footclient --app-id=tui-ai --title="AI System Doctor" -e "$0" --inline
+fi

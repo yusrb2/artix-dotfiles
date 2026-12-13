@@ -1,0 +1,7 @@
+#!/bin/sh
+if [ -d /sys/kernel/debug/bluetooth/hci0 ]; then
+    echo 6 > /sys/kernel/debug/bluetooth/hci0/conn_min_interval 2>/dev/null
+    echo 7 > /sys/kernel/debug/bluetooth/hci0/conn_max_interval 2>/dev/null
+    echo 0 > /sys/kernel/debug/bluetooth/hci0/conn_latency 2>/dev/null
+    echo 200 > /sys/kernel/debug/bluetooth/hci0/supervision_timeout 2>/dev/null
+fi

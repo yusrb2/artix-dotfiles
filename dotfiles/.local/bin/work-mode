@@ -1,0 +1,41 @@
+#!/bin/sh
+OFFICE_IP="${OFFICE_SERVER_IP:-192.168.1.10}"
+menu="1. IT Support Shift (Scratchpad + Ping Server + Worklog + RDP)
+2. Coding & Kuliah (Terminal + Yazi + Zen Browser)
+3. Zen Browser Saja
+4. Clean Slate (Tutup Jendela Kerja)"
+
+choice=$(printf '%s\n' "$menu" | fuzzel --dmenu --prompt="Workspace Mode ❯ " --width=58 --lines=4)
+[ -z "$choice" ] && exit 0
+
+case "$choice" in
+    "1."*)
+        wtype -M logo -k 1 -m logo 2>/dev/null || true
+        setsid -f /home/yusrTix/.local/bin/scratchpad >/dev/null 2>&1
+        setsid -f footclient --app-id=tui-ping --title="Watch: $OFFICE_IP" -e sh -c '
+            if command -v gping >/dev/null 2>&1; then
+                exec gping "$1"
+            else
+                exec ping "$1"
+            fi
+        ' _ "$OFFICE_IP" >/dev/null 2>&1
+        mkdir -p "$HOME/notes"
+        setsid -f footclient --app-id=tui-micro --title="Worklog" -e micro "$HOME/notes/worklog-$(date +'%Y-%m').md" >/dev/null 2>&1
+        setsid -f /home/yusrTix/.local/bin/rdp-winpro >/dev/null 2>&1
+        ;;
+    "2."*)
+        wtype -M logo -k 1 -m logo 2>/dev/null || true
+        setsid -f footclient >/dev/null 2>&1
+        setsid -f footclient --app-id=tui-yazi -e yazi "$HOME/Projects" >/dev/null 2>&1
+        setsid -f zen-browser >/dev/null 2>&1
+        ;;
+    "3."*)
+        setsid -f zen-browser >/dev/null 2>&1
+        ;;
+    "4."*)
+        for id in tui-yazi tui-micro tui-ping tui-netmon tui-disk tui-share tui-kb tui-qr tui-ai tui-calc tui-small tui-app taskmgr quicknote scratchpad pcmanfm; do
+            wlrctl window close "app_id:$id" 2>/dev/null || true
+        done
+        notify-send -r 968 -t 2500 "Clean Slate" "Jendela kerja dibersihkan"
+        ;;
+esac

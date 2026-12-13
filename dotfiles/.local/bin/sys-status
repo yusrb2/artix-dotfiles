@@ -1,0 +1,66 @@
+#!/bin/sh
+route_info=$(ip -4 route get 1.1.1.1 2>/dev/null)
+if [ -n "$route_info" ]; then
+    set -- $route_info
+    gw=""
+    dev=""
+    ip4=""
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            via) gw="$2"; shift ;;
+            dev) dev="$2"; shift ;;
+            src) ip4="$2"; shift ;;
+        esac
+        shift
+    done
+    net_str="${dev:-?}: ${ip4:-?} (GW: ${gw:-direct})"
+else
+    net_str="Offline"
+fi
+
+dns_list=""
+while read -r k v _; do
+    [ "$k" = "nameserver" ] && dns_list="${dns_list:+$dns_list, }$v"
+done < /etc/resolv.conf
+[ -z "$dns_list" ] && dns_list="N/A"
+
+vpn_if=$(ip -br link show 2>/dev/null | awk '$1 ~ /^(wg|tun|tap|tailscale)/ {printf "%s ", $1}')
+[ -n "$vpn_if" ] && vpn_str="VPN: ${vpn_if% }" || vpn_str="VPN: Off"
+
+temp_c="N/A"
+for z in /sys/class/thermal/thermal_zone*; do
+    [ -r "$z/type" ] || continue
+    read -r ztype < "$z/type"
+    case "$ztype" in
+        x86_pkg_temp|TCPU)
+            read -r zval < "$z/temp"
+            temp_c="$((zval / 1000))°C"
+            break
+            ;;
+    esac
+done
+
+mem_line=$(awk '/MemTotal:/ {t=$2} /MemAvailable:/ {a=$2} END {printf "%.1f/%.1fG", (t-a)/1048576, t/1048576}' /proc/meminfo)
+
+bat="N/A"
+bstat="AC"
+for b in /sys/class/power_supply/BAT*; do
+    [ -r "$b/capacity" ] || continue
+    read -r bat < "$b/capacity"
+    read -r bstat < "$b/status"
+    break
+done
+
+vol_raw=$(wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null)
+vol=$(awk -v s="$vol_raw" 'BEGIN{split(s,a," "); printf "%d%%", a[2]*100}')
+case "$vol_raw" in
+    *MUTED*) vol="${vol} (M)" ;;
+esac
+
+now=$(LC_TIME=C date +"%H:%M • %a %d %b")
+body="Net: $net_str
+DNS: $dns_list | $vpn_str
+CPU: $temp_c | RAM: $mem_line | Vol: $vol
+Bat: ${bat}% ($bstat)"
+
+notify-send -a "Status Sistem" -r 999 -t 5500 "$now" "$body"

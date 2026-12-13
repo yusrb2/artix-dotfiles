@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /home/yusrTix/.local/bin/snap-shot "$@"

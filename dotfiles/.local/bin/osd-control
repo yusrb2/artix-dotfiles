@@ -1,0 +1,70 @@
+#!/bin/sh
+mode="audio"
+case "$1" in
+    vol-up)
+        wpctl set-mute @DEFAULT_AUDIO_SINK@ 0
+        wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+
+        ;;
+    vol-down)
+        wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-
+        raw_chk=$(wpctl get-volume @DEFAULT_AUDIO_SINK@)
+        pct_chk=$(awk -v s="$raw_chk" 'BEGIN{split(s,a," "); printf "%d", a[2]*100}')
+        if [ "$pct_chk" -le 0 ]; then
+            wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.00
+            wpctl set-mute @DEFAULT_AUDIO_SINK@ 1
+        fi
+        ;;
+    vol-mute)
+        wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle
+        ;;
+    mic-mute)
+        wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle
+        mic=$(wpctl get-volume @DEFAULT_AUDIO_SOURCE@)
+        notify-send -r 992 -t 1500 "Microphone" "$mic"
+        exit 0
+        ;;
+    bri-up)
+        brightnessctl -q set +5%
+        mode="bri"
+        ;;
+    bri-down)
+        brightnessctl -q set 5%-
+        mode="bri"
+        ;;
+esac
+
+wob_sock="/tmp/wob.sock"
+use_wob=0
+[ -p "$wob_sock" ] && pgrep -x wob >/dev/null 2>&1 && use_wob=1
+
+if [ "$mode" = "bri" ]; then
+    bri=$(brightnessctl -m)
+    bri=${bri#*,*,*,}
+    bri=${bri%%,*}
+    pct=${bri%\%}
+    if [ "$use_wob" -eq 1 ]; then
+        printf '%s\n' "$pct" > "$wob_sock"
+    else
+        notify-send -r 992 -t 1500 "Layar" "Kecerahan: $bri"
+    fi
+else
+    raw=$(wpctl get-volume @DEFAULT_AUDIO_SINK@)
+    pct=$(awk -v s="$raw" 'BEGIN{split(s,a," "); printf "%d", a[2]*100}')
+    case "$raw" in
+        *MUTED*)
+            if [ "$use_wob" -eq 1 ]; then
+                printf '%s muted\n' "$pct" > "$wob_sock"
+            else
+                notify-send -r 992 -t 1500 "Audio" "Volume: MUTED"
+            fi
+            ;;
+        *)
+            if [ "$use_wob" -eq 1 ]; then
+                printf '%s\n' "$pct" > "$wob_sock"
+            else
+                notify-send -r 992 -t 1500 "Audio" "Volume: ${pct}%"
+            fi
+            pw-play /usr/share/sounds/freedesktop/stereo/audio-volume-change.oga >/dev/null 2>&1 &
+            ;;
+    esac
+fi

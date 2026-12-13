@@ -1,0 +1,33 @@
+#!/bin/sh
+DL="$HOME/Downloads"
+mkdir -p "$DL/Dokumen" "$DL/Gambar" "$DL/Arsip" "$DL/Installer" "$DL/Media"
+
+tidy_file() {
+    f="$1"
+    [ -f "$f" ] || return 0
+    base=$(basename "$f")
+    case "$base" in
+        .*|*.part|*.crdownload|*.tmp|*.download) return 0 ;;
+    esac
+    ext=$(printf '%s' "${base##*.}" | tr '[:upper:]' '[:lower:]')
+    [ "$ext" = "$base" ] && return 0
+    dest=""
+    case "$ext" in
+        pdf|doc|docx|xls|xlsx|ppt|pptx|csv|tsv|txt|md|odt|ods|rtf) dest="$DL/Dokumen" ;;
+        png|jpg|jpeg|webp|gif|svg|bmp|ico|avif) dest="$DL/Gambar" ;;
+        zip|tar|gz|bz2|xz|zst|7z|rar|iso) dest="$DL/Arsip" ;;
+        exe|msi|deb|rpm|appimage|pkg|sh|run) dest="$DL/Installer" ;;
+        mp3|flac|wav|ogg|opus|m4a|mp4|mkv|webm|avi|mov) dest="$DL/Media" ;;
+    esac
+    [ -n "$dest" ] && mv -n "$f" "$dest/" 2>/dev/null || true
+}
+
+for item in "$DL"/*; do
+    tidy_file "$item"
+done
+
+if command -v inotifywait >/dev/null 2>&1; then
+    inotifywait -m -q -e close_write -e moved_to --format '%f' "$DL" | while IFS= read -r fname; do
+        tidy_file "$DL/$fname"
+    done
+fi

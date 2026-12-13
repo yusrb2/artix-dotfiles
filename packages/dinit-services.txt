@@ -1,0 +1,10 @@
+bluetoothd
+chronyd
+dbus
+logind
+modules
+NetworkManager
+thermald
+tlp
+ufw
+zramen

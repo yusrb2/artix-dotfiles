@@ -1,0 +1,17 @@
+{
+    "autoclose": true,
+    "autoindent": true,
+    "clipboard": "external",
+    "colorscheme": "catppuccin-mocha",
+    "cursorline": true,
+    "hlsearch": true,
+    "mouse": true,
+    "reload": "auto",
+    "rmtrailingws": true,
+    "savecursor": true,
+    "saveundo": true,
+    "scrollbar": true,
+    "softwrap": true,
+    "tabsize": 4,
+    "tabstospaces": true
+}

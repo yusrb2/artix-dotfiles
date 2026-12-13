@@ -1,0 +1,49 @@
+#!/bin/sh
+mode="$1"
+if [ -z "$mode" ]; then
+    mode=$(printf "it\ndoctor\nclip\ncalc\nfind\npower" | fuzzel --dmenu --prompt="System Menu ❯ " --lines=6 --width=25)
+    [ -z "$mode" ] && exit 0
+fi
+
+case "$mode" in
+    it|net)
+        exec /home/yusrTix/.local/bin/net-diag
+        ;;
+    doctor)
+        exec /home/yusrTix/.local/bin/ai-doctor
+        ;;
+    power)
+        choice=$(printf "Lock Screen\nSuspend (Sleep)\nLogout\nReboot\nShutdown" | fuzzel --dmenu --prompt="Power ❯ " --lines=5 --width=25)
+        case "$choice" in
+            "Lock Screen") gtklock -d ;;
+            "Suspend (Sleep)") gtklock -d && loginctl suspend ;;
+            "Logout") labwc --exit ;;
+            "Reboot") loginctl reboot ;;
+            "Shutdown") loginctl poweroff ;;
+        esac
+        ;;
+    clip)
+        cliphist list | fuzzel --dmenu --prompt="Clipboard ❯ " --width=55 --lines=10 | cliphist decode | wl-copy
+        ;;
+    calc)
+        exp=$(printf "" | fuzzel --dmenu --prompt="Hitung ❯ " --lines=0 --width=35)
+        [ -z "$exp" ] && exit 0
+        if command -v qalc >/dev/null 2>&1; then
+            res=$(qalc -t "$exp" 2>/dev/null)
+        else
+            res=$(echo "scale=2; $exp" | bc -l 2>/dev/null)
+        fi
+        if [ -n "$res" ]; then
+            printf '%s' "$res" | wl-copy
+            notify-send -r 995 -t 4000 "Hasil: $res" "Rumus: $exp (Disalin)"
+        fi
+        ;;
+    find)
+        file=$(fd . "$HOME" --hidden \
+            --exclude .git --exclude .cache --exclude .local --exclude .config \
+            --exclude .npm --exclude .cargo --exclude .dotnet --exclude .gemini \
+            --exclude .antigravity-ide --exclude .steam --exclude .vscode --exclude .var \
+            --exclude node_modules | sed "s|^$HOME/||" | fuzzel --dmenu --prompt="Cari File ❯ " --width=55 --lines=12)
+        [ -n "$file" ] && xdg-open "$HOME/$file"
+        ;;
+esac

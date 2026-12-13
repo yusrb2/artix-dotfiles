@@ -1,0 +1,30 @@
+# Kredensial, secret, & kunci privat
+*secret*
+*token*
+*.key
+*.pem
+*.p12
+.env
+.env.*
+.git-credentials
+id_rsa*
+id_ed25519*
+tui-rdp-hosts.tsv
+wol-hosts.tsv
+
+# Cache, history, buffer editor, & log
+micro/buffers/
+*.history
+*_history
+*.log
+*.tmp
+*.bak
+*.swp
+_backup*/
+.DS_Store
+
+# Binary besar / terkompilasi di .local/bin
+dotfiles/.local/bin/tgpt
+dotfiles/.local/bin/voice-core
+dotfiles/.local/bin/voice-wake
+*.bin

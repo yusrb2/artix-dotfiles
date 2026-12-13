@@ -1,0 +1,33 @@
+#!/bin/sh
+items="✓  Check / Selesai
+✗  Cross / Gagal
+⚠  Warning / Peringatan
+⚡ Flash / Cepat
+🔒 Lock / Terkunci
+🔑 Key / Kredensial
+🖥  Server / Desktop
+🌐 Network / Web
+📡 Ping / Signal
+🔌 Plug / Port
+📁 Folder / Direktori
+📄 File / Dokumen
+📝 Catatan / Edit
+🔍 Search / Cari
+⚙  Config / Settings
+🚀 Deploy / Launch
+🐛 Bug / Debug
+🔥 Hot / Critical
+📌 Pin / Penting
+⏱  Timer / Durasi
+🎧 Audio / Musik
+📋 Clipboard
+→  Panah Kanan
+←  Panah Kiri
+❯  Prompt Chevron
+•  Bullet"
+
+sel=$(printf '%s\n' "$items" | fuzzel --dmenu --prompt="Icon & Emoji ❯ " --width=40 --lines=12)
+[ -z "$sel" ] && exit 0
+glyph=${sel%% *}
+printf '%s' "$glyph" | wl-copy
+wtype "$glyph" 2>/dev/null || true

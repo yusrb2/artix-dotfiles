@@ -1,0 +1,32 @@
+#!/bin/sh
+clip=$(wl-paste -n 2>/dev/null | tr '\n' ' ' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+[ "${#clip}" -gt 80 ] && clip=""
+
+q=$(printf '%s' "$clip" | fuzzel --dmenu --prompt="Translate / Calc ❯ " --width=54 --lines=1)
+[ -z "$q" ] && exit 0
+
+out=""
+if command -v qalc >/dev/null 2>&1; then
+    qres=$(qalc -t "$q" 2>/dev/null)
+    [ -n "$qres" ] && [ "$qres" != "$q" ] && out="[qalc] $qres"
+fi
+
+if command -v trans >/dev/null 2>&1; then
+    tres_id=$(trans -brief :id "$q" 2>/dev/null)
+    tres_en=$(trans -brief :en "$q" 2>/dev/null)
+    [ -n "$tres_id" ] && out="${out:+$out
+}[ID] $tres_id"
+    [ -n "$tres_en" ] && [ "$tres_en" != "$tres_id" ] && out="${out:+$out
+}[EN] $tres_en"
+elif [ -z "$out" ]; then
+    out="Pasang translate-shell: sudo pacman -S translate-shell"
+fi
+
+[ -z "$out" ] && exit 0
+lines=$(printf '%s\n' "$out" | wc -l)
+sel=$(printf '%s\n' "$out" | fuzzel --dmenu --prompt="Hasil (Enter = Copy) ❯ " --width=64 --lines="$lines")
+[ -z "$sel" ] && exit 0
+
+val=${sel#*] }
+printf '%s' "$val" | wl-copy
+notify-send -r 985 -t 3000 "Disalin" "$val"

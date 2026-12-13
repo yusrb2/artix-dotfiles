@@ -1,0 +1,54 @@
+#!/bin/sh
+dimmed=0
+full_notified=0
+hot_notified=0
+
+while :; do
+    for b in /sys/class/power_supply/BAT*; do
+        [ -r "$b/capacity" ] || continue
+        read -r bat < "$b/capacity"
+        read -r status < "$b/status"
+        if [ "$status" = "Discharging" ] && [ -n "$bat" ]; then
+            full_notified=0
+            if [ "$bat" -le 20 ] && [ "$dimmed" -eq 0 ]; then
+                cur_bri=$(brightnessctl -m 2>/dev/null | awk -F, '{gsub(/%/,"",$4); print $4}')
+                if [ -n "$cur_bri" ] && [ "$cur_bri" -gt 15 ] 2>/dev/null; then
+                    brightnessctl -q set 10% >/dev/null 2>&1 || true
+                    notify-send -u normal -r 998 -t 4000 "Mode Hemat (${bat}%)" "Layar diredupkan otomatis ke 10%"
+                fi
+                dimmed=1
+            fi
+            if [ "$bat" -le 15 ]; then
+                notify-send -u critical -r 998 "Baterai Lemah (${bat}%)" "Segera colokkan charger untuk menjaga umur baterai."
+                pw-play /usr/share/sounds/freedesktop/stereo/suspend-error.oga >/dev/null 2>&1 &
+            fi
+        else
+            dimmed=0
+            if [ -n "$bat" ] && [ "$bat" -ge 100 ] && [ "$full_notified" -eq 0 ]; then
+                full_notified=1
+                notify-send -u normal -r 969 -t 5000 "Baterai Penuh (100%)" "Cabut charger untuk menjaga umur baterai"
+            fi
+        fi
+        break
+    done
+
+    for z in /sys/class/thermal/thermal_zone*; do
+        [ -r "$z/type" ] || continue
+        read -r ztype < "$z/type"
+        case "$ztype" in
+            x86_pkg_temp|TCPU)
+                read -r zval < "$z/temp"
+                tc=$((zval / 1000))
+                if [ "$tc" -gt 85 ] && [ "$hot_notified" -eq 0 ]; then
+                    hot_notified=1
+                    notify-send -u critical -r 974 -t 6000 "Suhu CPU Tinggi (${tc}°C)" "Periksa beban proses (Ctrl+Shift+Esc)"
+                elif [ "$tc" -le 78 ]; then
+                    hot_notified=0
+                fi
+                break
+                ;;
+        esac
+    done
+
+    sleep 60
+done

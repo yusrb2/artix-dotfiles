@@ -1,0 +1,340 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+RDP_DB="${XDG_CONFIG_HOME:-$HOME/.config}/tui-rdp-hosts.tsv"
+APP_ID="rdp-winpro"
+BACKEND="wl"
+FULLSCREEN=1
+ENABLE_USB=0
+ENABLE_SMARTCARD=0
+USE_KERBEROS=0
+PROMPT_PASS=0
+SET_PASS=0
+PICK_MODE=0
+PROFILE_OVERRIDE=""
+TARGET_NAME=""
+
+RDP_HOST="${RDP_HOST:-192.168.1.10}"
+RDP_PORT="${RDP_PORT:-3389}"
+RDP_DOMAIN="${RDP_DOMAIN:-WORKGROUP}"
+RDP_USER="${RDP_USER:-admin}"
+RDP_PROFILE="${RDP_PROFILE:-gfx}"
+
+mkdir -p "$(dirname "$RDP_DB")" "$HOME/Downloads" "$HOME/Documents"
+touch "$RDP_DB"
+
+usage() {
+    cat <<'EOF'
+Usage: rdp-winpro [OPTIONS]
+  --pick          Pilih host RDP dari Fuzzel (CRUD + Keyring)
+  --host NAME     Pilih profil berdasarkan nama/host di tui-rdp-hosts.tsv
+  --gfx           Paksa profil LAN tajam (AVC444 + RFX + /network:lan)
+  --legacy        Paksa profil WAN gesit (Progressive RFX, tanpa wallpaper/animasi)
+  --wl            Gunakan wlfreerdp3 (default Wayland native)
+  --sdl           Gunakan sdl-freerdp3 (SDL3 Wayland)
+  --x11           Gunakan xfreerdp3 (XWayland)
+  --windowed      Mode jendela 1600x900
+  --usb           Aktifkan /usb:auto
+  --smartcard     Aktifkan /smartcard
+  --kerberos      Aktifkan autentikasi Kerberos
+  --prompt        Paksa prompt password baru
+  --set-password  Simpan/perbarui password ke secret-tool
+  -h, --help      Tampilkan bantuan
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --pick) PICK_MODE=1 ;;
+        --host) shift; TARGET_NAME="${1:-}" ;;
+        --gfx) PROFILE_OVERRIDE="gfx" ;;
+        --legacy) PROFILE_OVERRIDE="legacy" ;;
+        --wl) BACKEND="wl" ;;
+        --sdl) BACKEND="sdl" ;;
+        --x11) BACKEND="x11" ;;
+        --windowed) FULLSCREEN=0 ;;
+        --usb) ENABLE_USB=1 ;;
+        --smartcard) ENABLE_SMARTCARD=1 ;;
+        --kerberos) USE_KERBEROS=1 ;;
+        --prompt) PROMPT_PASS=1 ;;
+        --set-password) SET_PASS=1; PROMPT_PASS=1 ;;
+        -h|--help) usage; exit 0 ;;
+        *) exit 2 ;;
+    esac
+    shift
+done
+
+parse_host_port() {
+    local raw="$1"
+    if [[ "$raw" == *:* ]]; then
+        RDP_HOST="${raw%:*}"
+        RDP_PORT="${raw##*:}"
+    else
+        RDP_HOST="$raw"
+        RDP_PORT="3389"
+    fi
+}
+
+load_record() {
+    local line="$1"
+    local f_name f_user f_host f_dom f_prof
+    IFS=$'\t' read -r f_name f_user f_host f_dom f_prof <<< "$line"
+    RDP_USER="${f_user:-$RDP_USER}"
+    parse_host_port "${f_host:-$RDP_HOST}"
+    RDP_DOMAIN="${f_dom:-}"
+    RDP_PROFILE="${f_prof:-gfx}"
+}
+
+prompt_password() {
+    local target_user="$1" target_host="$2" pw=""
+    if [ -t 0 ] && [ -t 1 ]; then
+        read -rsp "Password RDP (${target_user}@${target_host}): " pw
+        echo >&2
+    elif command -v fuzzel >/dev/null 2>&1; then
+        while pgrep -x fuzzel >/dev/null 2>&1; do
+            sleep 0.02
+        done
+        pw=$(fuzzel --dmenu --password --prompt="Password (${target_user}@${target_host}) ❯ " --width=54 --lines=0 </dev/null 2>/tmp/rdp-fuzzel.err || true)
+    elif command -v zenity >/dev/null 2>&1; then
+        pw=$(zenity --password --title="RDP Login - ${target_host}" 2>/dev/null || true)
+    elif command -v pinentry >/dev/null 2>&1; then
+        pw=$(printf 'SETTITLE RDP Login\nSETPROMPT Password (%s):\nGETPIN\n' "$target_user" | pinentry 2>/dev/null | sed -n 's/^D //p')
+    fi
+    printf '%s' "$pw"
+}
+
+store_secret() {
+    local host_raw="$1" user="$2" dom="$3" pw="$4"
+    [ -z "$pw" ] && return 0
+    command -v secret-tool >/dev/null 2>&1 || return 0
+    local h_only="${host_raw%:*}"
+    local k_user="${user}"
+    [ -n "$dom" ] && [ "$dom" != "." ] && k_user="${dom}\\${user}"
+    printf '%s' "$pw" | secret-tool store --label="RDP (${h_only})" service "$APP_ID" host "$h_only" user "$k_user" 2>/dev/null || true
+}
+
+lookup_secret() {
+    local h_only="$1" k_user="$2" pw=""
+    if command -v secret-tool >/dev/null 2>&1; then
+        pw=$(secret-tool lookup service "$APP_ID" host "$h_only" user "$k_user" 2>/dev/null || true)
+    fi
+    if [ -z "$pw" ] && command -v rbw >/dev/null 2>&1; then
+        pw=$(rbw get "rdp:${h_only}" 2>/dev/null || rbw get "$h_only" 2>/dev/null || true)
+    fi
+    printf '%s' "$pw"
+}
+
+pick_host() {
+    while pgrep -x fuzzel >/dev/null 2>&1; do
+        sleep 0.02
+    done
+    while true; do
+        local saved crud menu lines choice
+        saved=$(awk -F'\t' 'NF>=3 {d=($4!="" && $4!="." ? $4"\\":""); p=($5!="" ? $5:"gfx"); printf "[Connect] %s (%s%s@%s) [%s]\n", $1, d, $2, $3, p}' "$RDP_DB")
+        crud=$'+ Tambah Koneksi Baru\n~ Edit Koneksi\n- Hapus Koneksi\n> Quick Connect'
+        if [ -n "$saved" ]; then
+            menu="${saved}"$'\n'"${crud}"
+        else
+            menu="$crud"
+        fi
+        lines=$(printf '%s\n' "$menu" | wc -l)
+        [ "$lines" -gt 12 ] && lines=12
+        choice=$(printf '%s\n' "$menu" | fuzzel --dmenu --prompt="RDP Wayland ❯ " --width=58 --lines="$lines" || true)
+        [ -z "$choice" ] && exit 0
+
+        case "$choice" in
+            "[Connect] "*)
+                local sel_name="${choice#\[Connect\] }"
+                sel_name="${sel_name% \(*\]}"
+                local rec
+                rec=$(awk -F'\t' -v n="$sel_name" '$1==n {print; exit}' "$RDP_DB")
+                [ -n "$rec" ] && load_record "$rec" && break
+                ;;
+            "+ Tambah Koneksi Baru")
+                local n_name n_host n_user n_dom n_prof n_pw k_u
+                n_name=$(printf '' | fuzzel --dmenu --prompt="Nama Profil ❯ " --width=40 --lines=0 || true)
+                [ -z "$n_name" ] && continue
+                n_host=$(printf '' | fuzzel --dmenu --prompt="Host[:Port] ❯ " --width=40 --lines=0 || true)
+                [ -z "$n_host" ] && continue
+                n_user=$(printf '' | fuzzel --dmenu --prompt="Username ❯ " --width=40 --lines=0 || true)
+                [ -z "$n_user" ] && continue
+                n_dom=$(printf '.' | fuzzel --dmenu --prompt="Domain (. = kosong) ❯ " --width=40 --lines=1 || true)
+                [ -z "$n_dom" ] && n_dom="."
+                n_prof=$(printf 'gfx\nlegacy' | fuzzel --dmenu --prompt="Profil ❯ " --width=30 --lines=2 || true)
+                [ -z "$n_prof" ] && n_prof="gfx"
+                printf '%s\t%s\t%s\t%s\t%s\n' "$n_name" "$n_user" "$n_host" "$n_dom" "$n_prof" >> "$RDP_DB"
+                k_u="$n_user"
+                [ "$n_dom" != "." ] && k_u="${n_dom}\\${n_user}"
+                n_pw=$(prompt_password "$k_u" "${n_host%:*}")
+                store_secret "$n_host" "$n_user" "$n_dom" "$n_pw"
+                ;;
+            "~ Edit Koneksi")
+                [ ! -s "$RDP_DB" ] && continue
+                local elist echoice old_name old_rec o_n o_u o_h o_d o_p u_n u_h u_u u_d u_p u_pw k_u
+                elist=$(awk -F'\t' 'NF>=3 {printf "%s (%s@%s)\n", $1, $2, $3}' "$RDP_DB")
+                echoice=$(printf '%s\n' "$elist" | fuzzel --dmenu --prompt="Edit Profil ❯ " --width=50 --lines=8 || true)
+                [ -z "$echoice" ] && continue
+                old_name="${echoice% \(*}"
+                old_rec=$(awk -F'\t' -v n="$old_name" '$1==n {print; exit}' "$RDP_DB")
+                IFS=$'\t' read -r o_n o_u o_h o_d o_p <<< "$old_rec"
+                u_n=$(printf '%s' "$o_n" | fuzzel --dmenu --prompt="Nama ❯ " --width=40 --lines=1 || true)
+                [ -z "$u_n" ] && continue
+                u_h=$(printf '%s' "$o_h" | fuzzel --dmenu --prompt="Host[:Port] ❯ " --width=40 --lines=1 || true)
+                [ -z "$u_h" ] && continue
+                u_u=$(printf '%s' "$o_u" | fuzzel --dmenu --prompt="User ❯ " --width=40 --lines=1 || true)
+                [ -z "$u_u" ] && continue
+                u_d=$(printf '%s' "${o_d:-.}" | fuzzel --dmenu --prompt="Domain ❯ " --width=40 --lines=1 || true)
+                [ -z "$u_d" ] && u_d="."
+                u_p=$(printf '%s\n%s' "${o_p:-gfx}" "$([ "${o_p:-gfx}" = "gfx" ] && echo legacy || echo gfx)" | fuzzel --dmenu --prompt="Profil ❯ " --width=30 --lines=2 || true)
+                [ -z "$u_p" ] && u_p="gfx"
+                awk -F'\t' -v old="$old_name" -v nn="$u_n" -v nu="$u_u" -v nh="$u_h" -v nd="$u_d" -v np="$u_p" \
+                    'BEGIN{OFS="\t"} $1==old {$1=nn;$2=nu;$3=nh;$4=nd;$5=np} {print}' "$RDP_DB" > "${RDP_DB}.tmp" && mv "${RDP_DB}.tmp" "$RDP_DB"
+                k_u="$u_u"
+                [ "$u_d" != "." ] && k_u="${u_d}\\${u_u}"
+                u_pw=$(prompt_password "$k_u" "${u_h%:*}")
+                store_secret "$u_h" "$u_u" "$u_d" "$u_pw"
+                ;;
+            "- Hapus Koneksi")
+                [ ! -s "$RDP_DB" ] && continue
+                local dlist dchoice del_name
+                dlist=$(awk -F'\t' 'NF>=3 {printf "%s (%s@%s)\n", $1, $2, $3}' "$RDP_DB")
+                dchoice=$(printf '%s\n' "$dlist" | fuzzel --dmenu --prompt="Hapus Profil ❯ " --width=50 --lines=8 || true)
+                [ -z "$dchoice" ] && continue
+                del_name="${dchoice% \(*}"
+                awk -F'\t' -v del="$del_name" '$1!=del' "$RDP_DB" > "${RDP_DB}.tmp" && mv "${RDP_DB}.tmp" "$RDP_DB"
+                ;;
+            "> Quick Connect")
+                local q_h q_u q_d
+                q_h=$(printf '' | fuzzel --dmenu --prompt="Host[:Port] ❯ " --width=38 --lines=0 || true)
+                [ -z "$q_h" ] && continue
+                q_u=$(printf '' | fuzzel --dmenu --prompt="Username ❯ " --width=38 --lines=0 || true)
+                [ -z "$q_u" ] && continue
+                q_d=$(printf '.' | fuzzel --dmenu --prompt="Domain (. = kosong) ❯ " --width=38 --lines=1 || true)
+                parse_host_port "$q_h"
+                RDP_USER="$q_u"
+                RDP_DOMAIN="$q_d"
+                RDP_PROFILE="gfx"
+                break
+                ;;
+        esac
+    done
+}
+
+if [ "$PICK_MODE" -eq 1 ]; then
+    pick_host
+elif [ -n "$TARGET_NAME" ]; then
+    REC=$(awk -F'\t' -v n="$TARGET_NAME" '$1==n || $3==n {print; exit}' "$RDP_DB")
+    [ -n "$REC" ] && load_record "$REC"
+fi
+
+[ -n "$PROFILE_OVERRIDE" ] && RDP_PROFILE="$PROFILE_OVERRIDE"
+[ "$RDP_DOMAIN" = "." ] && RDP_DOMAIN=""
+
+export LIBVA_DRIVER_NAME="${LIBVA_DRIVER_NAME:-iHD}"
+[ "$USE_KERBEROS" -eq 0 ] && export KRB5_CONFIG="/dev/null"
+
+if [ "$BACKEND" = "wl" ] && command -v wlfreerdp3 >/dev/null 2>&1; then
+    CLIENT="wlfreerdp3"
+elif [ "$BACKEND" = "sdl" ] && command -v sdl-freerdp3 >/dev/null 2>&1; then
+    CLIENT="sdl-freerdp3"
+    export SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-wayland}"
+    export SDL_APP_ID="$APP_ID"
+elif command -v xfreerdp3 >/dev/null 2>&1; then
+    CLIENT="xfreerdp3"
+else
+    notify-send -u critical "RDP Error" "FreeRDP 3 tidak ditemukan."
+    exit 1
+fi
+
+KEYRING_USER="${RDP_DOMAIN:+${RDP_DOMAIN}\\}${RDP_USER}"
+RDP_TITLE="RDP (${RDP_HOST}:${RDP_PORT})"
+
+RDP_PASS=""
+if [ "$PROMPT_PASS" -eq 0 ]; then
+    RDP_PASS=$(lookup_secret "$RDP_HOST" "$KEYRING_USER")
+fi
+
+if [ -z "$RDP_PASS" ]; then
+    RDP_PASS=$(prompt_password "$KEYRING_USER" "$RDP_HOST")
+    [ -z "$RDP_PASS" ] && exit 1
+    if [ "$SET_PASS" -eq 1 ] || [ "$PICK_MODE" -eq 1 ]; then
+        store_secret "$RDP_HOST" "$RDP_USER" "${RDP_DOMAIN:-.}" "$RDP_PASS"
+    fi
+fi
+
+ARGS=(
+    "/v:${RDP_HOST}:${RDP_PORT}"
+    "/u:${RDP_USER}"
+    "/p:${RDP_PASS}"
+    "/t:${RDP_TITLE}"
+    "/wm-class:${APP_ID}"
+    "/cert:tofu"
+    "/timeout:8000"
+    "+grab-keyboard"
+    "/kbd:layout:0x00000409"
+    "/gdi:hw"
+    "+async-channels"
+    "+async-update"
+    "/cache:bitmap:on,offscreen:on"
+    "/compression-level:2"
+    "/bpp:32"
+    "+fonts"
+    "+dynamic-resolution"
+    "+clipboard"
+    "/sound:sys:pulse"
+    "/microphone:sys:pulse"
+    "/drive:LinuxDownloads,${HOME}/Downloads"
+    "/drive:LinuxDocs,${HOME}/Documents"
+    "+printer"
+    "+auto-reconnect"
+    "/auto-reconnect-max-retries:5"
+    "-menu-anims"
+    "-window-drag"
+)
+
+[ "$USE_KERBEROS" -eq 0 ] && ARGS+=("/auth-pkg-list:!kerberos")
+
+if [ "$CLIENT" = "sdl-freerdp3" ]; then
+    ARGS+=("-sdl-connection-dialog")
+fi
+
+if [ "${RDP_USE_PROXY:-0}" -ne 1 ]; then
+    unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+fi
+
+[ -n "$RDP_DOMAIN" ] && ARGS+=("/d:${RDP_DOMAIN}")
+
+if [ "$RDP_PROFILE" = "legacy" ]; then
+    ARGS+=("/gfx:progressive:on,RFX:on" "/network:auto" "-wallpaper" "-themes")
+else
+    ARGS+=("/gfx:AVC444:on,RFX:on" "/network:lan" "+wallpaper")
+fi
+
+if [ "$FULLSCREEN" -eq 1 ]; then
+    ARGS+=("/f")
+else
+    ARGS+=("/w:1600" "/h:900")
+fi
+
+[ "$ENABLE_USB" -eq 1 ] && ARGS+=("/usb:auto")
+[ "$ENABLE_SMARTCARD" -eq 1 ] && ARGS+=("/smartcard")
+
+LOG_FILE="/tmp/rdp-last.log"
+set +e
+printf '%s\n' "${ARGS[@]}" | "$CLIENT" /args-from:stdin >"$LOG_FILE" 2>&1
+RC=$?
+set -e
+unset RDP_PASS ARGS
+
+if [ "$RC" -ne 0 ] && [ "$RC" -ne 12 ] && command -v notify-send >/dev/null 2>&1; then
+    if grep -q "ERRCONNECT_LOGON_FAILURE" "$LOG_FILE" 2>/dev/null; then
+        msg="Login/password salah. Gunakan Edit Koneksi atau rdp-winpro --prompt."
+    elif grep -qE "ERRCONNECT_CONNECT_FAILED|ERRCONNECT_DNS_NAME_NOT_FOUND|ERRCONNECT_SECURITY_NEGO_CONNECT_FAILED" "$LOG_FILE" 2>/dev/null; then
+        msg="Host ${RDP_HOST}:${RDP_PORT} tidak terjangkau atau port tertutup."
+    else
+        msg="Sesi berakhir (exit: ${RC}). Cek /tmp/rdp-last.log."
+    fi
+    notify-send -u normal -t 5000 "RDP (${RDP_HOST})" "$msg"
+fi
+
+exit "$RC"

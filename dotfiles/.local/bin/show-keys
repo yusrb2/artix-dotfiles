@@ -1,0 +1,84 @@
+#!/bin/sh
+RC="$HOME/.config/labwc/rc.xml"
+GEST="$HOME/.config/libinput-gestures.conf"
+
+LIST=$(awk '
+BEGIN {
+    in_kb = 0
+}
+FNR == NR {
+    if (/<keyboard>/) { in_kb = 1; next }
+    if (/<\/keyboard>/) { in_kb = 0; next }
+    if (!in_kb) next
+
+    if (/<keybind /) {
+        if (match($0, /key="[^"]+"/)) {
+            k = substr($0, RSTART + 5, RLENGTH - 6)
+            gsub(/C-/, "Ctrl+", k)
+            gsub(/W-/, "Super+", k)
+            gsub(/A-/, "Alt+", k)
+            gsub(/S-/, "Shift+", k)
+            gsub(/Super_L/, "Super (Tap)", k)
+        }
+    }
+    if (/<action / && k != "") {
+        act = ""; cmd = ""; to = ""; dir = ""
+        if (match($0, /name="[^"]+"/)) act = substr($0, RSTART + 6, RLENGTH - 7)
+        if (match($0, /command="[^"]+"/)) cmd = substr($0, RSTART + 9, RLENGTH - 10)
+        if (match($0, /to="[^"]+"/)) to = substr($0, RSTART + 4, RLENGTH - 5)
+        if (match($0, /direction="[^"]+"/)) dir = substr($0, RSTART + 11, RLENGTH - 12)
+
+        disp = cmd
+        gsub(/\/home\/[^\/]+\/\.local\/bin\//, "", disp)
+        sub(/^toggle-run (fuzzel|menu|app [^ ]+|win [^ ]+|hud '\''[^'\'']+'\''|hud "[^"]+") /, "", disp)
+
+        if (act == "Execute") {
+            printf "[labwc]   %-22s | %s ::EXEC:: %s\n", k, disp, cmd
+        } else if (act == "Reconfigure") {
+            printf "[labwc]   %-22s | Reload Config labwc ::EXEC:: labwc --reconfigure\n", k
+        } else {
+            extra = (to != "" ? " -> " to : (dir != "" ? " -> " dir : ""))
+            printf "[labwc]   %-22s | %s%s\n", k, act, extra
+        }
+        k = ""
+    }
+    next
+}
+/^[[:space:]]*gesture[[:space:]]+/ {
+    gtype = $2 " " $3 " (" $4 "-jari)"
+    cmd = ""
+    for (i = 5; i <= NF; i++) cmd = cmd (i > 5 ? " " : "") $i
+    disp = cmd
+    gsub(/\/home\/[^\/]+\/\.local\/bin\//, "", disp)
+    sub(/^toggle-run (fuzzel|menu|app [^ ]+|win [^ ]+|hud '\''[^'\'']+'\''|hud "[^"]+") /, "", disp)
+    printf "[gesture] %-22s | %s ::EXEC:: %s\n", gtype, disp, cmd
+}
+' "$RC" "$GEST")
+
+INAPP="[tui-hub] Super+u -> 1..18        | NetMon/Ping/Disk/Share/KB/MPV/AI/Doctor ::EXEC:: /home/yusrTix/.local/bin/tui-hub
+[doctor]  ai-doctor              | Diagnosis Service Dinit, Kernel & Disk + AI ::EXEC:: /home/yusrTix/.local/bin/ai-doctor
+[auto]    auto-tidy / apply-sys  | Auto-Sort Downloads / Pasang Rule Udev+NM ::EXEC:: /home/yusrTix/.local/bin/auto-tidy
+[ai]      ai / aicmd / pipe|ai   | CLI AI Chat, Generate Command (+copy), Analisis Pipe ::EXEC:: /home/yusrTix/.local/bin/ai-ask --chat
+[rdp]     Super+F6               | Lepas/Ambil Grab Keyboard RDP (labwc) ::EXEC:: /home/yusrTix/.local/bin/rdp-winpro --pick
+[rdp]     Ctrl+Alt+Enter         | Toggle Fullscreen RDP (wlfreerdp3) ::EXEC:: /home/yusrTix/.local/bin/rdp-winpro --pick
+[foot]    Ctrl+Shift+C / V       | Copy / Paste Terminal ::EXEC:: footclient
+[foot]    Ctrl+Shift+R / F       | Reset / Search Scrollback ::EXEC:: footclient
+[yazi]    h j k l / / / q        | Navigasi / Cari / Keluar ::EXEC:: footclient --app-id=tui-yazi -e yazi
+[yazi]    Space / y / x / p      | Select / Copy / Cut / Paste ::EXEC:: footclient --app-id=tui-yazi -e yazi
+[micro]   Ctrl+S / Q / F / G     | Save / Quit / Find / Keybindings ::EXEC:: footclient --app-id=tui-micro -e micro
+[tmux]    Ctrl+B c / n / % / \"   | Tab Baru / Next / Split V / H ::EXEC:: /home/yusrTix/.local/bin/scratchpad
+[tmux]    Ctrl+B d / [           | Detach / Copy-Scroll Mode ::EXEC:: /home/yusrTix/.local/bin/scratchpad
+[sync]    dot-sync               | Backup Dotfiles ke ~/dotfiles & Git ::EXEC:: /home/yusrTix/.local/bin/dot-sync
+[clean]   clean-system           | Audit & Hapus Paket Mubazir / Orphan ::EXEC:: footclient --app-id=tui-small -e /home/yusrTix/.local/bin/clean-system"
+
+DISPLAY_LIST=$(printf '%s\n%s\n' "$LIST" "$INAPP" | sed 's/ ::EXEC:: .*//')
+SELECTED=$(printf '%s\n' "$DISPLAY_LIST" | fuzzel --dmenu --prompt="Master Shortcuts ❯ " --width=76 --lines=16)
+[ -z "$SELECTED" ] && exit 0
+
+FULL_LINE=$(printf '%s\n' "$LIST" "$INAPP" | awk -v sel="$SELECTED" '{k=$0; sub(/ ::EXEC:: .*/, "", k); if (k == sel) {print; exit}}')
+case "$FULL_LINE" in
+    *" ::EXEC:: "*)
+        CMD=${FULL_LINE#* ::EXEC:: }
+        PATH="$HOME/.local/bin:$PATH" setsid -f sh -c "$CMD" >/dev/null 2>&1 || sh -c "$CMD" >/dev/null 2>&1 &
+        ;;
+esac

@@ -1,0 +1,55 @@
+#!/bin/sh
+run_once_bin() {
+    bin=$1
+    shift
+    pgrep -u "$USER" -x "$bin" >/dev/null 2>&1 || ("$bin" "$@" >/dev/null 2>&1 &)
+}
+
+run_once_pat() {
+    pat=$1
+    shift
+    pgrep -u "$USER" -f "$pat" >/dev/null 2>&1 || ("$@" >/dev/null 2>&1 &)
+}
+
+dbus-update-activation-environment --all 2>/dev/null
+brightnessctl set 10% >/dev/null 2>&1 &
+
+run_once_bin swaybg -c '#11111b'
+run_once_bin mako
+run_once_bin foot --server
+run_once_bin pipewire
+run_once_bin pipewire-pulse
+run_once_bin wireplumber
+run_once_pat 'wl-paste --type text' wl-paste --type text --watch cliphist store
+run_once_pat 'wl-paste --type image' wl-paste --type image --watch cliphist store
+run_once_pat 'udiskie --no-automount' udiskie --no-automount --notify
+run_once_bin wlsunset -l -7.59 -L 110.95 -t 2000 -T 6500
+run_once_pat 'libinput-gestures' libinput-gestures
+
+if command -v wob >/dev/null 2>&1; then
+    if ! pgrep -u "$USER" -x wob >/dev/null 2>&1; then
+        rm -f /tmp/wob.sock && mkfifo /tmp/wob.sock
+        sh -c 'tail -f /tmp/wob.sock | wob' >/dev/null 2>&1 &
+    fi
+fi
+
+if command -v waycorner >/dev/null 2>&1; then
+    run_once_bin waycorner
+fi
+
+run_once_bin swayidle -w \
+    timeout 300 'gtklock -d' \
+    timeout 600 'wlopm --off *' resume 'wlopm --on *' \
+    timeout 900 'loginctl suspend' \
+    before-sleep 'gtklock -d' \
+    after-resume 'wlopm --on *'
+
+run_once_pat '/.local/bin/bat-guard' /home/yusrTix/.local/bin/bat-guard
+run_once_pat '/.local/bin/net-watch' /home/yusrTix/.local/bin/net-watch
+run_once_pat '/.local/bin/auto-tidy' /home/yusrTix/.local/bin/auto-tidy
+/home/yusrTix/.local/bin/auto-init >/dev/null 2>&1 &
+run_once_pat 'gnome-keyring-daemon' gnome-keyring-daemon --start --components=secrets
+
+# whisper-server dinonaktifkan dari autostart agar hemat RAM & baterai.
+# Jalankan manual bila diperlukan:
+# nohup nice -n 15 whisper-server -m "$HOME/.local/share/whisper/ggml-small-q5_1.bin" --host 127.0.0.1 --port 8178 -t 1 --audio-ctx 320 -l id -bs 1 -bo 1 --no-timestamps --max-context 0 -et 2.40 -lpt -1.00 -nth 0.65 >/dev/null 2>&1 &

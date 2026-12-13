@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CANDIDATES=(
+    waybar swaync kanshi wlogout nwg-drawer xsettingsd
+    easyeffects xdotool nano numbat impala blueman
+)
+
+INSTALLED=()
+for pkg in "${CANDIDATES[@]}"; do
+    if pacman -Qq "$pkg" >/dev/null 2>&1; then
+        INSTALLED+=("$pkg")
+    fi
+done
+
+ORPHANS=()
+while IFS= read -r opkg; do
+    [ -n "$opkg" ] && ORPHANS+=("$opkg")
+done < <(pacman -Qtdq 2>/dev/null || true)
+
+echo "=== AUDIT PEMBERSIHAN SISTEM ARTIX ==="
+if [ "${#INSTALLED[@]}" -gt 0 ]; then
+    echo "Paket mubazir terpasang (${#INSTALLED[@]}): ${INSTALLED[*]}"
+else
+    echo "Tidak ada paket mubazir dari daftar audit."
+fi
+
+if [ "${#ORPHANS[@]}" -gt 0 ]; then
+    echo "Paket orphan terdeteksi (${#ORPHANS[@]}): ${ORPHANS[*]}"
+else
+    echo "Tidak ada paket orphan."
+fi
+
+if [ "${#INSTALLED[@]}" -eq 0 ] && [ "${#ORPHANS[@]}" -eq 0 ] && ! command -v paccache >/dev/null 2>&1; then
+    echo "Sistem sudah bersih."
+    exit 0
+fi
+
+read -rp "Lanjutkan penghapusan & bersihkan cache (paccache -rk2)? [y/N]: " ans
+case "${ans:-n}" in
+    y|Y)
+        if [ "${#INSTALLED[@]}" -gt 0 ]; then
+            sudo pacman -Rns "${INSTALLED[@]}"
+        fi
+        ORPHANS_NOW=$(pacman -Qtdq 2>/dev/null || true)
+        if [ -n "$ORPHANS_NOW" ]; then
+            sudo pacman -Rns $ORPHANS_NOW
+        fi
+        if command -v paccache >/dev/null 2>&1; then
+            sudo paccache -rk2
+        fi
+        echo "Pembersihan selesai."
+        ;;
+    *)
+        echo "Dibatalkan."
+        ;;
+esac

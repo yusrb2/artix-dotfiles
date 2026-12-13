@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+STATE="/tmp/quick-timer.state"
+
+if [ -f "$STATE" ]; then
+    IFS=$'\t' read -r end_ep label tpid < "$STATE" || true
+    if [ -n "${tpid:-}" ] && kill -0 "$tpid" 2>/dev/null; then
+        now=$(date +%s)
+        rem=$((end_ep - now))
+        [ "$rem" -lt 0 ] && rem=0
+        mm=$((rem / 60))
+        ss=$((rem % 60))
+        act=$(printf 'Sisa Waktu: %02d:%02d (%s)\nBatalkan Timer\nTutup' "$mm" "$ss" "$label" | fuzzel --dmenu --prompt="Timer Aktif ❯ " --width=44 --lines=3 || true)
+        if [ "$act" = "Batalkan Timer" ]; then
+            pkill -P "$tpid" 2>/dev/null || true
+            kill "$tpid" 2>/dev/null || true
+            rm -f "$STATE"
+            notify-send -r 975 -t 2500 "Quick Timer" "Timer ($label) dibatalkan."
+        fi
+        exit 0
+    fi
+    rm -f "$STATE"
+fi
+
+choice=$(printf '5m  (Break Singkat)\n15m (Review Tiket)\n25m (Pomodoro)\n45m (Deep Work)' | fuzzel --dmenu --prompt="Timer (menit / preset) ❯ " --width=36 --lines=4 || true)
+[ -z "$choice" ] && exit 0
+
+mins="${choice%%[^0-9]*}"
+[ -z "$mins" ] && exit 0
+[ "$mins" -le 0 ] 2>/dev/null && exit 0
+
+secs=$((mins * 60))
+label="${mins} menit"
+end_ep=$(($(date +%s) + secs))
+
+nohup bash -c '
+    sleep "$1"
+    rm -f "$2"
+    notify-send -u critical -t 0 -a "Quick Timer" "Waktu Habis ($3)" "Klik untuk menutup pengingat ini"
+    pw-play /usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga >/dev/null 2>&1 &
+' _ "$secs" "$STATE" "$label" >/dev/null 2>&1 &
+
+bg_pid=$!
+printf '%s\t%s\t%s\n' "$end_ep" "$label" "$bg_pid" > "$STATE"
+notify-send -r 975 -t 3000 "Quick Timer" "Hitung mundur $label dimulai"

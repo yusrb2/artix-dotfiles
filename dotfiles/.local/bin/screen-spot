@@ -1,0 +1,14 @@
+#!/bin/sh
+DIR="$HOME/Pictures/Screenshots"
+mkdir -p "$DIR"
+FILE="$DIR/spot_$(date +'%Y%m%d_%H%M%S').png"
+
+if command -v satty >/dev/null 2>&1; then
+    exec sh -c 'grim - | satty --fullscreen --filename - --output-filename "$1" --copy-command wl-copy --early-exit' _ "$FILE"
+elif command -v imv >/dev/null 2>&1; then
+    exec sh -c 'grim - | imv -f -'
+else
+    tmp="/tmp/screen-spot.png"
+    grim "$tmp" && wl-copy < "$tmp"
+    exec mpv --fs --image-display-duration=inf --force-window=yes --no-osc "$tmp"
+fi

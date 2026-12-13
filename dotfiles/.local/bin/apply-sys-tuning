@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SRC="/home/yusrTix/.config/_sys_setup"
+
+rm -f /etc/udev/rules.d/99-power-profile.rules /etc/udev/rules.d/99-usb-serial.rules \
+      /etc/NetworkManager/dispatcher.d/99-office-net /usr/local/bin/usb-serial-notify
+
+install -Dm644 "$SRC/99-auto-power.rules" /etc/udev/rules.d/99-auto-power.rules
+install -Dm644 "$SRC/99-auto-bt-audio.rules" /etc/udev/rules.d/99-auto-bt-audio.rules
+install -Dm644 "$SRC/99-auto-usb.rules" /etc/udev/rules.d/99-auto-usb.rules
+
+install -Dm755 "$SRC/power-event-handler" /usr/local/bin/power-event-handler
+install -Dm755 "$SRC/bt-audio-handler" /usr/local/bin/bt-audio-handler
+install -Dm755 "$SRC/usb-event-handler" /usr/local/bin/usb-event-handler
+install -Dm755 "$SRC/99-net-auto" /etc/NetworkManager/dispatcher.d/99-net-auto
+install -Dm755 "$SRC/auto-maint" /usr/local/bin/auto-maint
+
+mkdir -p /etc/sysctl.d /etc/cron.weekly
+cat <<'EOF' > /etc/sysctl.d/99-workstation.conf
+kernel.dmesg_restrict = 0
+vm.swappiness = 10
+EOF
+sysctl --system >/dev/null 2>&1 || true
+
+ln -sf /usr/local/bin/auto-maint /etc/cron.weekly/auto-maint
+
+udevadm control --reload-rules
+udevadm trigger --subsystem-match=power_supply
+echo "Full event-driven tuning installed: udev (power/bt/usb), NetworkManager (99-net-auto), sysctl, cron.weekly."

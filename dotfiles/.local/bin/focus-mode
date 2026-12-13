@@ -1,0 +1,17 @@
+#!/bin/sh
+STATE="/tmp/focus-mode.active"
+
+if [ -f "$STATE" ]; then
+    rm -f "$STATE"
+    makoctl mode -r do-not-disturb >/dev/null 2>&1 || true
+    if ! pgrep -x swayidle >/dev/null 2>&1; then
+        setsid -f swayidle -w timeout 300 'gtklock -d' timeout 600 'wlopm --off *' resume 'wlopm --on *' before-sleep 'gtklock -d' >/dev/null 2>&1
+    fi
+    notify-send -r 984 -t 3000 "Focus Mode: NONAKTIF" "Notifikasi & auto-lock kembali normal"
+else
+    notify-send -r 984 -t 2000 "Focus Mode: AKTIF" "DND aktif & swayidle dijeda"
+    sleep 0.2
+    touch "$STATE"
+    makoctl mode -a do-not-disturb >/dev/null 2>&1 || true
+    pkill -x swayidle 2>/dev/null || true
+fi

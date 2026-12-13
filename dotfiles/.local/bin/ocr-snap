@@ -1,0 +1,17 @@
+#!/bin/sh
+if ! command -v tesseract >/dev/null 2>&1; then
+    notify-send -u normal -r 987 -t 4000 "OCR Snap" "Pasang tesseract: sudo pacman -S tesseract tesseract-data-eng"
+    exit 1
+fi
+
+geom=$(slurp 2>/dev/null)
+[ -z "$geom" ] && exit 0
+
+txt=$(grim -g "$geom" - | tesseract stdin stdout --psm 6 2>/dev/null | sed '/^[[:space:]]*$/d')
+if [ -n "$txt" ]; then
+    printf '%s' "$txt" | wl-copy
+    preview=$(printf '%s' "$txt" | head -n 3 | tr '\n' ' ')
+    notify-send -r 987 -t 4500 "OCR Disalin" "$preview"
+else
+    notify-send -r 987 -t 2500 "OCR Snap" "Tidak ada teks terdeteksi"
+fi

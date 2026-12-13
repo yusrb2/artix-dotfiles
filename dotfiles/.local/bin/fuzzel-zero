@@ -1,0 +1,19 @@
+#!/bin/sh
+time_now=$(LC_TIME=C date +"%H:%M")
+bat=""
+status=""
+for b in /sys/class/power_supply/BAT*; do
+    [ -r "$b/capacity" ] || continue
+    read -r bat < "$b/capacity"
+    read -r status < "$b/status"
+    break
+done
+
+if [ -n "$bat" ]; then
+    [ "$status" = "Charging" ] && icon="+" || icon=""
+    prompt="[$time_now | ${icon}${bat}%] ❯ "
+else
+    prompt="[$time_now] ❯ "
+fi
+
+exec fuzzel --prompt="$prompt"

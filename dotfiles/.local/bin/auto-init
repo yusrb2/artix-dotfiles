@@ -1,0 +1,15 @@
+#!/bin/sh
+i=0
+while [ "$i" -lt 20 ]; do
+    line=$(wpctl status 2>/dev/null | grep -m1 'effect_input\.audiophile_eq.*\[Audio/Sink\]')
+    if [ -n "$line" ]; then
+        id=${line%%.*}
+        id=${id##*[!0-9]}
+        if [ -n "$id" ]; then
+            wpctl set-default "$id"
+            exit 0
+        fi
+    fi
+    sleep 0.2
+    i=$((i + 1))
+done

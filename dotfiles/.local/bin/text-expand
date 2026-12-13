@@ -1,0 +1,18 @@
+#!/bin/sh
+d=$(date +'%Y-%m-%d')
+t=$(date +'%H:%M')
+
+templates="Salam Tiket     | Halo, terima kasih laporannya. Saat ini sedang kami cek ({date} {time}).
+Tindak Lanjut   | Sedang kami eskalasi dan pantau progresnya ({date} {time}).
+Selesai / Close | Kendala sudah ditangani dan normal kembali per {date} {time}. Silakan konfirmasi.
+Minta AnyDesk/IP| Mohon info IP lokal atau kode remote agar dapat kami bantu periksa ({time}).
+Restart Layanan | Silakan coba restart komputer/aplikasi lalu kabari hasilnya ({date}).
+RDP Office Note | Server RDP Kantor (${OFFICE_SERVER_IP:-192.168.1.10}) diperiksa pada {date} pukul {time}."
+
+sel=$(printf '%s\n' "$templates" | fuzzel --dmenu --prompt="Text Expander ❯ " --width=78 --lines=6)
+[ -z "$sel" ] && exit 0
+
+body=${sel#* | }
+body=$(printf '%s' "$body" | sed "s/{date}/$d/g; s/{time}/$t/g")
+printf '%s' "$body" | wl-copy
+wtype "$body" 2>/dev/null || notify-send -r 972 -t 2500 "Text Expander" "Teks disalin ke clipboard"

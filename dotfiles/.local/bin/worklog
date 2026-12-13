@@ -1,0 +1,35 @@
+#!/bin/sh
+LOG_DIR="$HOME/notes"
+mkdir -p "$LOG_DIR"
+LOG_FILE="$LOG_DIR/worklog-$(date +'%Y-%m').md"
+
+entry=$(printf '> Salin Rekap Hari Ini\n> Buka Worklog (Micro)' | fuzzel --dmenu --prompt="Worklog ❯ " --width=58 --lines=2)
+[ -z "$entry" ] && exit 0
+
+today=$(date +'%Y-%m-%d')
+
+case "$entry" in
+    "> Salin Rekap Hari Ini")
+        if [ -f "$LOG_FILE" ]; then
+            recap=$(awk -v d="## $today" '$0==d{f=1} f && /^## / && $0!=d{exit} f{print}' "$LOG_FILE")
+            if [ -n "$recap" ]; then
+                printf '%s' "$recap" | wl-copy
+                notify-send -r 973 -t 3000 "Worklog" "Rekap $today disalin ke clipboard"
+            else
+                notify-send -r 973 -t 2500 "Worklog" "Belum ada entri untuk $today"
+            fi
+        fi
+        ;;
+    "> Buka Worklog (Micro)")
+        exec footclient --app-id=tui-micro --title="Worklog" -e micro "$LOG_FILE"
+        ;;
+    *)
+        if ! grep -qx "## $today" "$LOG_FILE" 2>/dev/null; then
+            printf '\n## %s\n\n' "$today" >> "$LOG_FILE"
+        fi
+        ip4=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')
+        stamp=$(date +'%H:%M')
+        printf -- '- [%s] (%s) %s\n' "$stamp" "${ip4:-offline}" "$entry" >> "$LOG_FILE"
+        notify-send -r 973 -t 2500 "Worklog Tercatat" "[$stamp] $entry"
+        ;;
+esac

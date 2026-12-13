@@ -1,0 +1,35 @@
+#!/bin/sh
+mode="$1"
+shift
+
+case "$mode" in
+    fuzzel|menu)
+        if pkill -x fuzzel 2>/dev/null; then
+            exit 0
+        fi
+        exec "$@"
+        ;;
+    app|win)
+        target="$1"
+        shift
+        if wlrctl window find "app_id:$target" 2>/dev/null; then
+            wlrctl window close "app_id:$target" 2>/dev/null && exit 0
+        fi
+        if [ "$target" = "pcmanfm" ] && pkill -x pcmanfm 2>/dev/null; then
+            exit 0
+        fi
+        exec "$@"
+        ;;
+    hud)
+        tag="$1"
+        shift
+        if makoctl list 2>/dev/null | grep -q "$tag"; then
+            makoctl dismiss -a >/dev/null 2>&1
+            exit 0
+        fi
+        exec "$@"
+        ;;
+    *)
+        exec "$mode" "$@"
+        ;;
+esac

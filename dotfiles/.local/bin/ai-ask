@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+export LANG="${LANG:-C.UTF-8}"
+export AI_PROVIDER="kilocode"
+export AI_ROTATE_PROVIDERS="kilocode,powerbrain,pollinations,isou"
+
+sys_ctx="Jawab sangat ringkas, padat, tanpa markdown berlebih, langsung ke solusi (konteks: Artix Linux dinit/labwc, Windows Pro/Dynamics AX 2012, IT Support)."
+
+show_hud() {
+  local title="$1"
+  local body="$2"
+  printf '%s' "$body" | wl-copy
+  makoctl dismiss -a >/dev/null 2>&1
+  notify-send -a "ai-hud" -t 15000 "$title (Tersalin ke Clipboard)" "$body"
+}
+
+if [ ! -t 0 ]; then
+  input=$(cat)
+  [ -z "$input" ] && exit 0
+  tgpt -q --preprompt "$sys_ctx Analisis dan berikan solusi singkat:" "$input"
+  exit 0
+fi
+
+case "$1" in
+  --chat)
+    exec "$HOME/.local/bin/toggle-run" win tui-app footclient --app-id=tui-app -e tgpt -i
+    ;;
+  --clip)
+    clip=$(wl-paste 2>/dev/null)
+    [ -z "$clip" ] && exit 0
+    notify-send -a "ai-hud" -t 3000 "AI Menganalisis Clipboard..." "Mohon tunggu..."
+    ans=$(tgpt -q --preprompt "$sys_ctx Analisis teks/error berikut:" "$clip")
+    [ -n "$ans" ] && show_hud "Hasil Analisis Clipboard" "$ans"
+    ;;
+  --fuzzel-view)
+    q=$("$HOME/.local/bin/toggle-run" menu fuzzel --dmenu --prompt="AI> " --width=60 --lines=0)
+    [ -z "$q" ] && exit 0
+    ans=$(tgpt -q --preprompt "$sys_ctx" "$q")
+    [ -z "$ans" ] && exit 0
+    printf '%s' "$ans" | wl-copy
+    printf '%s\n' "$ans" | fold -s -w 76 | fuzzel --dmenu --prompt="Hasil (Enter=Copy) > " --width=80 --lines=15 >/dev/null
+    ;;
+  --ask|"")
+    q=$("$HOME/.local/bin/toggle-run" menu fuzzel --dmenu --prompt="AI> " --width=60 --lines=0)
+    [ -z "$q" ] && exit 0
+    if [[ "$q" == !* ]]; then
+      cmd=$(tgpt -s -q "${q#!}")
+      printf '%s' "$cmd" | wl-copy
+      notify-send -a "ai-hud" -t 8000 "AI Command Disalin" "$cmd"
+      exit 0
+    fi
+    notify-send -a "ai-hud" -t 3000 "AI Berpikir..." "$q"
+    if [[ "$q" == \?* ]]; then
+      ans=$(tgpt --provider isou -q --preprompt "$sys_ctx" "${q#\?}")
+    else
+      ans=$(tgpt -q --preprompt "$sys_ctx" "$q")
+    fi
+    [ -n "$ans" ] && show_hud "AI Jawaban" "$ans"
+    ;;
+  *)
+    tgpt -q --preprompt "$sys_ctx" "$*"
+    ;;
+esac

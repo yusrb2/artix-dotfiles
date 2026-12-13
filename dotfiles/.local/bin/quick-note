@@ -1,0 +1,41 @@
+#!/bin/sh
+NOTES_DIR="$HOME/Notes"
+mkdir -p "$NOTES_DIR/runbooks"
+
+if [ "$1" = "search" ]; then
+    if [ -t 0 ] && command -v fzf >/dev/null 2>&1; then
+        if command -v rg >/dev/null 2>&1; then
+            pick=$(rg --line-number --no-heading --color=never . "$NOTES_DIR" 2>/dev/null | fzf --delimiter=: --with-nth=1,2,3)
+        else
+            pick=$(grep -rn . "$NOTES_DIR" 2>/dev/null | fzf)
+        fi
+    else
+        if command -v rg >/dev/null 2>&1; then
+            pick=$(rg --line-number --no-heading --color=never . "$NOTES_DIR" 2>/dev/null | sed "s|^$NOTES_DIR/||" | fuzzel --dmenu --prompt="Cari Catatan ❯ " --width=70 --lines=14)
+        else
+            pick=$(grep -rn . "$NOTES_DIR" 2>/dev/null | sed "s|^$NOTES_DIR/||" | fuzzel --dmenu --prompt="Cari Catatan ❯ " --width=70 --lines=14)
+        fi
+    fi
+    [ -z "$pick" ] && exit 0
+    file=${pick%%:*}
+    rest=${pick#*:}
+    line=${rest%%:*}
+    [ "${file#/}" = "$file" ] && file="$NOTES_DIR/$file"
+    exec footclient --app-id=quicknote -e micro +"${line:-1}" "$file"
+fi
+
+today=$(date +'%Y-%m-%d')
+stamp=$(date +'%H:%M')
+note_file="$NOTES_DIR/${today}.md"
+
+if [ ! -f "$note_file" ]; then
+    printf '# Catatan Harian %s\n\n## %s\n\n' "$today" "$stamp" > "$note_file"
+else
+    last_line=$(awk 'NF{l=$0} END{print l}' "$note_file")
+    case "$last_line" in
+        "## "*) ;;
+        *) printf '\n## %s\n\n' "$stamp" >> "$note_file" ;;
+    esac
+fi
+
+exec footclient --app-id=quicknote -e micro "$note_file"

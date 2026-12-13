@@ -1,0 +1,10 @@
+#!/bin/sh
+if command -v hyprpicker >/dev/null 2>&1; then
+    hex=$(hyprpicker -a 2>/dev/null)
+    [ -n "$hex" ] && notify-send -r 986 -t 3000 "Color Picker" "Warna $hex disalin ke clipboard"
+elif command -v wl-color-picker >/dev/null 2>&1; then
+    hex=$(wl-color-picker clipboard 2>/dev/null)
+    [ -n "$hex" ] && notify-send -r 986 -t 3000 "Color Picker" "Warna $hex disalin ke clipboard"
+else
+    notify-send -u normal -r 986 -t 4000 "Color Picker" "Pasang paket: sudo pacman -S hyprpicker"
+fi
