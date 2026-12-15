@@ -2,6 +2,7 @@ alsa-utils
 base
 base-devel
 bc
+bind
 bluetui
 bluez
 bluez-dinit
@@ -58,6 +59,7 @@ linux-firmware
 mako
 micro
 mpv
+musl
 ncdu
 networkmanager
 network-manager-applet
@@ -68,6 +70,7 @@ noto-fonts
 npm
 nwg-look
 onlyoffice-bin
+openbsd-netcat
 os-prober
 pacman-contrib
 paru

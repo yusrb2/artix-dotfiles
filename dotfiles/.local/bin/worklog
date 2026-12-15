@@ -7,7 +7,7 @@ use IPC::Open2;
 use POSIX qw(strftime);
 
 my $home     = $ENV{HOME} // '/home/yusrTix';
-my $log_dir  = "$home/notes";
+my $log_dir  = "$home/Notes";
 make_path($log_dir) unless -d $log_dir;
 my $log_file = "$log_dir/worklog-" . strftime('%Y-%m', localtime) . '.md';
 my $arg      = $ARGV[0] // '';

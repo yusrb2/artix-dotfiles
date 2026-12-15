@@ -105,3 +105,4 @@ trap '__cmd_timer_start' DEBUG
 PROMPT_COMMAND="__cmd_timer_stop${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
 
 PS1='\[\033[01;32m\]\u@\h\[\033[00m\]:\[\033[01;34m\]\w\[\033[00m\]\$ '
+export PATH="$HOME/.cargo/bin:$PATH"

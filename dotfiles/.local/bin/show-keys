@@ -150,7 +150,7 @@ my @inapp = (
     [ '[micro]   Ctrl+S / Q / F / G     | Save / Quit / Find / Keybindings', 'footclient --app-id=tui-micro -e micro' ],
     [ '[tmux]    Ctrl+B c / n / % / "   | Tab Baru / Next / Split V / H', "$home/.local/bin/scratchpad" ],
     [ '[tmux]    Ctrl+B d / [           | Detach / Copy-Scroll Mode', "$home/.local/bin/scratchpad" ],
-    [ '[sync]    dot-sync               | Backup Dotfiles ke ~/dotfiles & Git', "$home/.local/bin/dot-sync" ],
+    [ '[sync]    dot-sync               | Sync Dotfiles ke ~/artix-dotfiles & Git', "$home/.local/bin/dot-sync" ],
     [ '[clean]   clean-system           | Audit & Hapus Paket Mubazir / Orphan', "footclient --app-id=tui-small -e $home/.local/bin/clean-system" ],
 );
 

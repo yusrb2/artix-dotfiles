@@ -15,7 +15,7 @@
       <tap>yes</tap>
       <naturalScroll>no</naturalScroll>
       <accelProfile>flat</accelProfile>
-      <accelSpeed>0.2</accelSpeed>
+      <accelSpeed>0.5</accelSpeed>
     </device>
   </libinput>
 
