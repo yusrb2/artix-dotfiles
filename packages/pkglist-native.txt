@@ -23,6 +23,7 @@ dinit
 direnv
 dnscrypt-proxy
 dnscrypt-proxy-dinit
+dosfstools
 earlyoom
 earlyoom-dinit
 efibootmgr
@@ -83,6 +84,7 @@ pipewire-pulse
 powertop
 qrencode
 ripgrep
+rsync
 rustup
 slurp
 smartmontools
@@ -102,6 +104,7 @@ ufw-dinit
 vulkan-intel
 wdisplays
 whisper-cpp
+wimlib
 wireplumber
 wl-clipboard
 wlopm
